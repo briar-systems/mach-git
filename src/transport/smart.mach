@@ -1,4 +1,4 @@
-# smart http, protocol v2, over mach-fetch: `ls-refs` for tags and a depth 1
+# smart http, protocol v2, over mach-fetch's https: `ls-refs` for tags and a depth 1
 # `fetch` of one wanted commit
 #
 # opening asks `info/refs` for the server's capabilities, so a server that
@@ -27,6 +27,7 @@ use A: std.allocator;
 use std.allocator.page;
 use std.collections.vector;
 use std.collections.vector.Vector;
+use io_error: std.io.error;
 use std.memory;
 use std.text.string.str_free;
 use std.types.bool.bool;
@@ -220,11 +221,12 @@ fun start(s: *Smart, url: View) err[Error] {
     val response: res[*u8, A.Error] = A.allocate[u8](?s.pages, s.options.max_response_bytes);
     if (sel response.err) { ret err[Error].err{Error.alloc{response.err}}; }
     s.response = response.ok;
-    if (!client.open_loop(?s.loop, s.options.trust)) { ret err[Error].err{Error.network{client.CAUSE_CONNECT}}; }
+    # a loop that will not open is this process's runtime, not the network
+    if (!client.open_loop(?s.loop, s.options.trust)) { ret err[Error].err{Error.io{io_error.make(io_error.OTHER, io_error.OP_OPEN)}}; }
     s.loop_open = true;
     if (!client.make_exchange(?s.exchange, s.request, REQUEST_BYTES, s.response, s.options.max_response_bytes,
         ?s.items[0], FIELD_COUNT, field.limits(FIELD_COUNT, 16384, 128, 8192))) {
-        ret err[Error].err{Error.network{client.CAUSE_REQUEST}};
+        ret err[Error].err{Error.io{io_error.make(io_error.INVALID, io_error.OP_OPEN)}};
     }
     s.exchange_open = true;
     var body:   View;

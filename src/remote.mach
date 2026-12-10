@@ -53,7 +53,7 @@ rec Scheme {
 val SCHEME_COUNT: usize                = 7;
 val SCHEMES:      [SCHEME_COUNT]Scheme = [SCHEME_COUNT]Scheme{
     Scheme{prefix: "https://", transport: ?smart.TRANSPORT, missing: nil},
-    Scheme{prefix: "http://", transport: ?smart.TRANSPORT, missing: nil},
+    Scheme{prefix: "http://", transport: nil, missing: "http without tls is not offered, use https"},
     Scheme{prefix: "file://", transport: ?file.TRANSPORT, missing: nil},
     Scheme{prefix: "ssh://", transport: nil, missing: "ssh is not a transport here yet"},
     Scheme{prefix: "git+ssh://", transport: nil, missing: "ssh is not a transport here yet"},
@@ -139,7 +139,8 @@ pub fun tags(r: *Remote, a: *A.Allocator) res[Vector[transport.Tag], Error] {
 }
 
 # writes the tree of the commit `commit` into `dir`, made when it does not
-# exist and empty when it does, with each file's executable bit and symlinks
+# exist and empty when it does, with each file's executable bit and symlinks.
+# a fetch that fails partway leaves what it wrote, for the caller to remove.
 pub fun fetch(r: *Remote, commit: *Id, dir: str) err[Error] {
     var s:       Store;
     val fetched: err[Error] = r.transport.fetch(r.state, commit, ?s);
@@ -234,6 +235,7 @@ test remote__refuses_what_it_cannot_reach {
     if (!refused_as("ssh://git@github.com/briar-systems/mach-git", true)) { ret 1; }
     if (!refused_as("git@github.com:briar-systems/mach-git.git", true))   { ret 2; }
     if (!refused_as("git://github.com/briar-systems/mach-git", true))     { ret 3; }
+    if (!refused_as("http://github.com/briar-systems/mach-git", true))    { ret 8; }
     if (!refused_as("SSH://host/repo", true))                             { ret 4; }
     if (!refused_as("github.com/briar-systems/mach-git", false))          { ret 5; }
     if (!refused_as("file://host/repo", false))                           { ret 6; }
@@ -310,10 +312,18 @@ test remote__mach_template_over_https {
     var cmd: [4096]u8;
     var mem: writer.Memory;
     var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
-    format.format(?w, "git clone -q --depth 1 --branch '{}' {} '{}/clone' && sh test/compare.sh '{}/clone' > '{}/expect'",
+    format.format(?w, "git -c advice.detachedHead=false clone -q --depth 1 --branch '{}' {} '{}/clone' && sh test/compare.sh '{}/clone' > '{}/expect'",
         tag.name, TEMPLATE, ?fx.dir[0], ?fx.dir[0], ?fx.dir[0]);
     cmd[mem.len] = 0;
     if (!fixture.run(?cmd[0]))        { ret 7; }
     if (!fixture.matches(?fx, "out")) { ret 8; }
+    # an id the server does not have is refused in the server's own words
+    var absent: Id;
+    if (!parse_id(?r, "0123456789abcdef0123456789abcdef01234567", ?absent)) { ret 9; }
+    val refused: err[Error] = fetch(?r, ?absent, fixture.path(?fx, "absent", ?out[0]));
+    if (!sel refused.err) { ret 10; }
+    var said: [512]u8;
+    print.eprintln(error.describe(refused.err, ?said[0], 512));
+    if (!sel refused.err.server) { ret 11; }
     ret 0;
 }
