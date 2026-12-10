@@ -1,5 +1,5 @@
 [project]
-id = "example"
+id = "git"
 version = "0.1.0"
 mach = "^7"
 src = "src"
@@ -38,10 +38,10 @@ sys  = "windows"
 env  = "msvc"
 abi  = "win64"
 
-[artifact.example]
+[artifact.git]
 kind = "bin"
 entry = "bin/main.mach"
-out = "{project.work}/bin/example{artifact.suffix}"
+out = "{project.work}/bin/git{artifact.suffix}"
 targets = ["*"]
 
 [profile.debug]
