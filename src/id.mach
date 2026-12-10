@@ -1,0 +1,101 @@
+# object ids: a hash of the repository's format, held at the widest width
+
+use git.format;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+# the hash lies in four words so std's natural equality and hash apply, and
+# `bytes` reads it as bytes. MAX_SIZE is their width.
+# ---
+# w0:   first eight bytes of the hash
+# w1:   next eight
+# w2:   next eight
+# w3:   last eight
+# size: bytes in the hash, the format's size; the bytes past it are zero
+pub rec Id {
+    w0:   u64;
+    w1:   u64;
+    w2:   u64;
+    w3:   u64;
+    size: u8;
+}
+
+# the hash's bytes, `size` of them
+pub fun bytes(value: *Id) *u8 {
+    ret (?value.w0)::*u8;
+}
+
+# the id held in the `size` bytes at `p`
+pub fun of(p: *u8, size: usize) Id {
+    var value: Id;
+    val out:   *u8   = bytes(?value);
+    var i:     usize = 0;
+    for (i < size && i < format.MAX_SIZE) {
+        out[i] = p[i];
+        i      = i + 1;
+    }
+    value.size = i::u8;
+    ret value;
+}
+
+pub fun equal(a: *Id, b: *Id) bool {
+    ret a.size == b.size && a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3;
+}
+
+# whether the `size` bytes at `p` are this id
+pub fun matches(a: *Id, p: *u8, size: usize) bool {
+    if (a.size::usize != size) { ret false; }
+    val have: *u8   = bytes(a);
+    var i:    usize = 0;
+    for (i < size) {
+        if (have[i] != p[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+fun nibble(c: u8) i32 {
+    if (c >= '0' && c <= '9') { ret (c - '0')::i32; }
+    if (c >= 'a' && c <= 'f') { ret (c - 'a' + 10)::i32; }
+    ret -1;
+}
+
+# reads the lowercase hex of an id of `size` bytes from `text`, which holds
+# exactly twice that many characters. git never writes uppercase.
+pub fun parse(text: *u8, len: usize, size: usize, out: *Id) bool {
+    if (size > format.MAX_SIZE || len != size * 2) { ret false; }
+    var value: Id;
+    val dst:   *u8   = bytes(?value);
+    var i:     usize = 0;
+    for (i < size) {
+        val hi: i32 = nibble(text[i * 2]);
+        val lo: i32 = nibble(text[i * 2 + 1]);
+        if (hi < 0 || lo < 0) { ret false; }
+        dst[i] = ((hi << 4) | lo)::u8;
+        i      = i + 1;
+    }
+    value.size = size::u8;
+    @out       = value;
+    ret true;
+}
+
+val DIGITS: [16]u8 = "0123456789abcdef";
+
+# the id's hex, nul-terminated
+# ---
+# out: holds 2 * format.MAX_SIZE + 1 bytes
+pub fun hex(value: *Id, out: *u8) {
+    val have: *u8   = bytes(value);
+    var i:    usize = 0;
+    for (i < value.size::usize) {
+        out[i * 2]     = DIGITS[(have[i] >> 4)::usize];
+        out[i * 2 + 1] = DIGITS[(have[i] & 15)::usize];
+        i              = i + 1;
+    }
+    out[i * 2] = 0;
+}
+
+# the length of an id's hex with its terminator
+pub val HEX_CAPACITY: usize = format.MAX_SIZE * 2 + 1;

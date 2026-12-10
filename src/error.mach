@@ -1,0 +1,113 @@
+# errors as values: what failed, with the server's own words when it gave any
+
+use git.id;
+use git.id.Id;
+use A: std.allocator;
+use std.format;
+use io_error: std.io.error;
+use std.io.writer;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+
+pub val MESSAGE_CAPACITY: usize = 256;
+
+# a short text, nul-terminated, held by value so an error owns no memory
+pub rec Message {
+    text: [MESSAGE_CAPACITY]u8;
+    len:  usize;
+}
+
+# ---
+# alloc:       the allocator refused
+# url:         the url names no repository a transport here reads
+# unsupported: the url's transport has no member here, such as ssh
+# io:          a local file or directory operation refused
+# network:     the request did not complete, with mach-fetch's cause
+# status:      the server answered with an http status other than 200
+# protocol:    the server's reply is not what the git protocol says
+# server:      the server reported an error in its own words
+# format:      the repository's object format is not one this library has
+# corrupt:     a pack, index, object or ref is malformed
+# mismatch:    an object's content does not hash to the id it was read as
+# missing:     an object the operation needs is not in the repository or the pack
+# kind:        an object is not of the type the operation needs
+# path:        a tree entry that cannot be written safely, such as `..` or `.git`
+# destination: the directory to write into exists and is not empty
+pub tag Error: u8 {
+    alloc:       A.Error;
+    url:         Message;
+    unsupported: Message;
+    io:          io_error.Error;
+    network:     u8;
+    status:      u16;
+    protocol:    Message;
+    server:      Message;
+    format:      Message;
+    corrupt:     Message;
+    mismatch:    Id;
+    missing:     Id;
+    kind:        Id;
+    path:        Message;
+    destination: Message;
+}
+
+fun append(m: *Message, p: *u8, n: usize) {
+    var i: usize = 0;
+    for (i < n && m.len + 1 < MESSAGE_CAPACITY) {
+        # control bytes from a server are shown as '?' rather than reach a terminal
+        var c: u8 = p[i];
+        if (c < 32 || c == 127) { c = '?'; }
+        m.text[m.len] = c;
+        m.len         = m.len + 1;
+        i             = i + 1;
+    }
+    m.text[m.len] = 0;
+}
+
+# `s`, cut to the capacity
+pub fun message(s: str) Message {
+    var m: Message;
+    append(?m, s, str_len(s));
+    ret m;
+}
+
+# `s` followed by the bytes of `v`, cut to the capacity
+pub fun message_with(s: str, v: View) Message {
+    var m: Message;
+    append(?m, s, str_len(s));
+    append(?m, v.data, v.len);
+    ret m;
+}
+
+fun with_id(w: *writer.Writer, what: str, value: Id) {
+    var hex: [id.HEX_CAPACITY]u8;
+    var v:   Id = value;
+    id.hex(?v, ?hex[0]);
+    format.format(w, "{} {}", what, ?hex[0]);
+}
+
+# renders the error as one line into `out`, which holds `capacity` bytes, and
+# returns it as a str in `out`
+pub fun describe(e: Error, out: *u8, capacity: usize) str {
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, out, capacity);
+    if (sel e.alloc)       { format.format(?w, "out of memory"); }
+    or (sel e.url)         { format.format(?w, "url: {}", ?e.url.text[0]); }
+    or (sel e.unsupported) { format.format(?w, "unsupported: {}", ?e.unsupported.text[0]); }
+    or (sel e.io)          { format.format(?w, "io: {}", io_error.kind_name(e.io.kind)); }
+    or (sel e.network)     { format.format(?w, "network: request failed, cause {}", e.network); }
+    or (sel e.status)      { format.format(?w, "http status {}", e.status); }
+    or (sel e.protocol)    { format.format(?w, "protocol: {}", ?e.protocol.text[0]); }
+    or (sel e.server)      { format.format(?w, "remote: {}", ?e.server.text[0]); }
+    or (sel e.format)      { format.format(?w, "object format: {}", ?e.format.text[0]); }
+    or (sel e.corrupt)     { format.format(?w, "corrupt: {}", ?e.corrupt.text[0]); }
+    or (sel e.mismatch)    { with_id(?w, "object does not hash to its id", e.mismatch); }
+    or (sel e.missing)     { with_id(?w, "missing object", e.missing); }
+    or (sel e.kind)        { with_id(?w, "object of the wrong type", e.kind); }
+    or (sel e.path)        { format.format(?w, "unsafe path in tree: {}", ?e.path.text[0]); }
+    or (sel e.destination) { format.format(?w, "destination: {}", ?e.destination.text[0]); }
+    out[mem.len] = 0;
+    ret out;
+}

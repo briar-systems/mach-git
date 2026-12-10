@@ -1,0 +1,84 @@
+# zlib streams laid end to end, as a pack stores its entries
+#
+# a pack records each entry's inflated size and never its compressed one, so
+# the next entry starts wherever this stream ends. the inflater reads up to
+# eight bytes ahead, so after the adler32 trailer any bytes still in its bit
+# buffer belong to what follows, and the end is the input taken less those.
+# deflate.zlib counts them as consumed (briar-systems/mach-deflate#29), which
+# is why the framing is here over deflate.inflate.
+
+use deflate.adler32;
+use I: deflate.inflate;
+use git.error;
+use git.error.Error;
+use std.types.result.res;
+use std.types.size.usize;
+
+fun corrupt(what: error.Message) res[usize, Error] {
+    ret res[usize, Error].err{Error.corrupt{what}};
+}
+
+# inflates the zlib stream at the start of `src` into `dst`, which must be
+# exactly the stream's inflated size, and returns how many bytes of `src` the
+# stream occupies. the inflater's window is reused and its state reset.
+pub fun inflate_exact(inf: *I.Inflater, src: *u8, src_len: usize, dst: *u8, dst_len: usize) res[usize, Error] {
+    if (src_len < 2) { ret corrupt(error.message("zlib stream cut short")); }
+    val cmf: u32 = src[0]::u32;
+    val flg: u32 = src[1]::u32;
+    if ((cmf & 0x0F) != 8 || ((cmf >> 4) & 0x0F) > 7 || (cmf * 256 + flg) % 31 != 0 || (flg & 0x20) != 0) {
+        ret corrupt(error.message("zlib header"));
+    }
+    I.reset(inf);
+    var pos:     usize = 2;
+    var written: usize = 0;
+    var sum:     u32   = adler32.make();
+    var spare:   [1]u8;
+    for (!I.is_done(inf)) {
+        # past the declared size, one spare byte lets the final block's end be
+        # read, and catches a stream longer than its entry said
+        var out:  *u8   = ?dst[written];
+        var room: usize = dst_len - written;
+        if (room == 0) {
+            out  = ?spare[0];
+            room = 1;
+        }
+        val step: res[I.Progress, I.InflateError] = I.decompress(inf, ?src[pos], src_len - pos, out, room);
+        if (sel step.err) { ret corrupt(error.message("deflate data")); }
+        val p: I.Progress = step.ok;
+        pos = pos + p.consumed;
+        if (p.written > 0) {
+            if (written == dst_len) { ret corrupt(error.message("object larger than its entry")); }
+            sum     = adler32.update(sum, out, p.written);
+            written = written + p.written;
+        }
+        if (p.status == I.NEED_INPUT) { ret corrupt(error.message("zlib stream cut short")); }
+    }
+    if (written != dst_len) { ret corrupt(error.message("object smaller than its entry")); }
+    I.align_to_byte(inf);
+    var trailer: [4]u8;
+    var have:    usize = 0;
+    for (have < 4 && I.buffered_bytes(inf) > 0) {
+        trailer[have] = I.pop_buffered(inf);
+        have          = have + 1;
+    }
+    for (have < 4 && pos < src_len) {
+        trailer[have] = src[pos];
+        have          = have + 1;
+        pos           = pos + 1;
+    }
+    if (have < 4) { ret corrupt(error.message("zlib stream cut short")); }
+    val want: u32 = (trailer[0]::u32 << 24) | (trailer[1]::u32 << 16) | (trailer[2]::u32 << 8) | trailer[3]::u32;
+    if (want != sum) { ret corrupt(error.message("zlib checksum")); }
+    ret res[usize, Error].ok{pos - I.buffered_bytes(inf)};
+}
+
+# inflates at most `capacity` bytes from the start of the zlib stream in `src`
+# into `dst`, for reading a loose object's header before its size is known.
+# nothing is verified: the whole stream is read again by inflate_exact.
+pub fun inflate_prefix(inf: *I.Inflater, src: *u8, src_len: usize, dst: *u8, capacity: usize) res[usize, Error] {
+    if (src_len < 2) { ret corrupt(error.message("zlib stream cut short")); }
+    I.reset(inf);
+    val step: res[I.Progress, I.InflateError] = I.decompress(inf, ?src[2], src_len - 2, dst, capacity);
+    if (sel step.err) { ret corrupt(error.message("deflate data")); }
+    ret res[usize, Error].ok{step.ok.written};
+}

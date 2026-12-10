@@ -1,0 +1,252 @@
+# pack entries: decoding one at an offset and resolving deltas against their bases
+#
+# a wire pack and a pack on disk share this. what differs is how a REF_DELTA's
+# base is found, which the owner answers through `base`: the wire store looks
+# in the ids it has computed so far, a repository through its whole store.
+
+use I: deflate.inflate;
+use git.delta;
+use git.error;
+use git.error.Error;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use git.object;
+use git.object.Object;
+use git.zstream;
+use A: std.allocator;
+use std.collections.map;
+use std.collections.map.Map;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+pub val OFS_DELTA: u8 = 6;
+pub val REF_DELTA: u8 = 7;
+
+# the longest delta chain resolved, past any a git writes (pack.depth caps at 4095)
+val MAX_CHAIN: usize = 10000;
+
+# one entry's header
+# ---
+# kind:        the pack type, an object kind or OFS_DELTA or REF_DELTA
+# size:        the inflated size of the entry's data
+# data:        where its zlib stream starts
+# base_offset: an OFS_DELTA's base
+# base_id:     a REF_DELTA's base
+pub rec Entry {
+    kind:        u8;
+    size:        usize;
+    data:        usize;
+    base_offset: usize;
+    base_id:     Id;
+}
+
+fun corrupt(what: str) err[Error] {
+    ret err[Error].err{Error.corrupt{error.message(what)}};
+}
+
+# decodes the entry header at `at`
+pub fun entry(f: *Format, data: *u8, len: usize, at: usize, out: *Entry) err[Error] {
+    var e:   Entry;
+    var pos: usize = at;
+    if (pos >= len) { ret corrupt("pack entry past the end"); }
+    var b: u8 = data[pos];
+    pos    = pos + 1;
+    e.kind = (b >> 4) & 7;
+    var size:  u64 = (b & 15)::u64;
+    var shift: u64 = 4;
+    for ((b & 0x80) != 0) {
+        if (pos >= len || shift > 57) { ret corrupt("pack entry size"); }
+        b     = data[pos];
+        pos   = pos + 1;
+        size  = size | ((b & 0x7f)::u64 << shift);
+        shift = shift + 7;
+    }
+    e.size = size::usize;
+    if (e.kind == OFS_DELTA) {
+        if (pos >= len) { ret corrupt("pack delta offset"); }
+        b   = data[pos];
+        pos = pos + 1;
+        var back: u64 = (b & 0x7f)::u64;
+        for ((b & 0x80) != 0) {
+            if (pos >= len || back > (0xFFFF_FFFF_FFFF_FFFF::u64 >> 8)) { ret corrupt("pack delta offset"); }
+            b    = data[pos];
+            pos  = pos + 1;
+            back = ((back + 1) << 7) | (b & 0x7f)::u64;
+        }
+        if (back == 0 || back > at::u64) { ret corrupt("pack delta offset out of range"); }
+        e.base_offset = at - back::usize;
+    }
+    or (e.kind == REF_DELTA) {
+        if (f.size > len - pos) { ret corrupt("pack delta base cut short"); }
+        e.base_id = id.of(?data[pos], f.size);
+        pos       = pos + f.size;
+    }
+    or (e.kind < object.COMMIT || e.kind > object.TAG) { ret corrupt("pack entry type"); }
+    e.data = pos;
+    @out   = e;
+    ret err[Error].ok{};
+}
+
+# finds a REF_DELTA's base by id
+pub def BaseFun: fun(ptr, *Id, *Object) err[Error];
+
+# ---
+# format:   the pack's object format
+# data:     the whole pack
+# len:      its length
+# a:        where inflated entries and resolved objects live, for the pack's life
+# inf:      the inflater every entry is read with
+# resolved: objects by the offset of their entry
+# inflated: delta data a scan already inflated, by offset
+# base_ctx: state for `base`
+# base:     finds a REF_DELTA's base
+pub rec Pack {
+    format:   *Format;
+    data:     *u8;
+    len:      usize;
+    a:        *A.Allocator;
+    inf:      *I.Inflater;
+    resolved: Map[usize, Object];
+    inflated: Map[usize, Object];
+    base_ctx: ptr;
+    base:     BaseFun;
+}
+
+pub fun init(p: *Pack, f: *Format, data: *u8, len: usize, a: *A.Allocator, inf: *I.Inflater, base_ctx: ptr, base: BaseFun) {
+    p.format   = f;
+    p.data     = data;
+    p.len      = len;
+    p.a        = a;
+    p.inf      = inf;
+    p.resolved = map.init[usize, Object](a);
+    p.inflated = map.init[usize, Object](a);
+    p.base_ctx = base_ctx;
+    p.base     = base;
+}
+
+pub fun dnit(p: *Pack) {
+    map.dnit[usize, Object](?p.resolved);
+    map.dnit[usize, Object](?p.inflated);
+}
+
+fun alloc_failed(e: A.Error) err[Error] {
+    ret err[Error].err{Error.alloc{e}};
+}
+
+# inflates the entry `e` and returns the bytes of the pack its stream takes
+pub fun inflate(p: *Pack, e: *Entry, out: **u8, used: *usize) err[Error] {
+    var bytes: *u8 = nil;
+    if (e.size > 0) {
+        val got: res[*u8, A.Error] = A.allocate[u8](p.a, e.size);
+        if (sel got.err) { ret alloc_failed(got.err); }
+        bytes = got.ok;
+    }
+    val took: res[usize, Error] = zstream.inflate_exact(p.inf, ?p.data[e.data], p.len - e.data, bytes, e.size);
+    if (sel took.err) { ret err[Error].err{took.err}; }
+    @out  = bytes;
+    @used = took.ok;
+    ret err[Error].ok{};
+}
+
+pub fun remember(p: *Pack, offset: usize, value: Object) err[Error] {
+    val put: res[bool, A.Error] = map.insert[usize, Object](?p.resolved, offset, value);
+    if (sel put.err) { ret alloc_failed(put.err); }
+    ret err[Error].ok{};
+}
+
+# keeps a delta's inflated data from a scan, so resolving it reads no stream again
+pub fun keep_inflated(p: *Pack, offset: usize, kind: u8, data: *u8, len: usize) err[Error] {
+    val put: res[bool, A.Error] = map.insert[usize, Object](?p.inflated, offset, Object{kind: kind, data: data, len: len});
+    if (sel put.err) { ret alloc_failed(put.err); }
+    ret err[Error].ok{};
+}
+
+fun delta_data(p: *Pack, offset: usize, e: *Entry, out: **u8) err[Error] {
+    var key: usize        = offset;
+    val got: opt[*Object] = map.get[usize, Object](?p.inflated, ?key);
+    if (sel got.some) {
+        @out = got.some.data;
+        ret err[Error].ok{};
+    }
+    var used: usize = 0;
+    ret inflate(p, e, out, ?used);
+}
+
+# the object the entry at `offset` holds, its deltas applied
+pub fun object_at(p: *Pack, offset: usize, out: *Object) err[Error] {
+    var chain: Vector[usize] = vector.init[usize](p.a);
+    fin { vector.dnit[usize](?chain); }
+    var entries: Vector[Entry] = vector.init[Entry](p.a);
+    fin { vector.dnit[Entry](?entries); }
+    var base: Object;
+    var at:   usize = offset;
+    for {
+        var key:   usize        = at;
+        val known: opt[*Object] = map.get[usize, Object](?p.resolved, ?key);
+        if (sel known.some) {
+            base = @known.some;
+            brk;
+        }
+        var e:      Entry;
+        val parsed: err[Error] = entry(p.format, p.data, p.len, at, ?e);
+        if (sel parsed.err) { ret parsed; }
+        if (e.kind != OFS_DELTA && e.kind != REF_DELTA) {
+            var bytes:    *u8        = nil;
+            var used:     usize      = 0;
+            val inflated: err[Error] = inflate(p, ?e, ?bytes, ?used);
+            if (sel inflated.err) { ret inflated; }
+            base = Object{kind: e.kind, data: bytes, len: e.size};
+            val kept: err[Error] = remember(p, at, base);
+            if (sel kept.err) { ret kept; }
+            brk;
+        }
+        if (vector.length[usize](?chain) >= MAX_CHAIN) { ret corrupt("delta chain too long"); }
+        val pushed: res[usize, A.Error] = vector.push[usize](?chain, at);
+        if (sel pushed.err) { ret alloc_failed(pushed.err); }
+        val pushed_entry: res[usize, A.Error] = vector.push[Entry](?entries, e);
+        if (sel pushed_entry.err) { ret alloc_failed(pushed_entry.err); }
+        if (e.kind == OFS_DELTA) {
+            at = e.base_offset;
+            cnt;
+        }
+        var wanted: Id         = e.base_id;
+        val found:  err[Error] = p.base(p.base_ctx, ?wanted, ?base);
+        if (sel found.err) { ret found; }
+        brk;
+    }
+    var i: usize = vector.length[usize](?chain);
+    for (i > 0) {
+        i = i - 1;
+        val at_slot:    opt[*usize] = vector.get[usize](?chain, i);
+        val entry_slot: opt[*Entry] = vector.get[Entry](?entries, i);
+        if (sel at_slot.none)    { ret corrupt("delta chain"); }
+        if (sel entry_slot.none) { ret corrupt("delta chain"); }
+        val e:     *Entry     = entry_slot.some;
+        val off:   usize      = @at_slot.some;
+        var instr: *u8        = nil;
+        val read:  err[Error] = delta_data(p, off, e, ?instr);
+        if (sel read.err) { ret read; }
+        var h: delta.Header;
+        if (!delta.header(instr, e.size, ?h)) { ret corrupt("delta header"); }
+        var result: *u8 = nil;
+        if (h.result > 0) {
+            val got: res[*u8, A.Error] = A.allocate[u8](p.a, h.result);
+            if (sel got.err) { ret alloc_failed(got.err); }
+            result = got.ok;
+        }
+        val applied: err[Error] = delta.apply(base.data, base.len, instr, e.size, h, result);
+        if (sel applied.err) { ret applied; }
+        base = Object{kind: base.kind, data: result, len: h.result};
+        val kept: err[Error] = remember(p, off, base);
+        if (sel kept.err) { ret kept; }
+    }
+    @out = base;
+    ret err[Error].ok{};
+}

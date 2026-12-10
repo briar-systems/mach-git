@@ -1,0 +1,51 @@
+# object formats: the hash a repository names its objects by
+#
+# a format is a row of data, so sha256 joins by adding a row to FORMATS. nothing
+# else in the library knows an id's width: tree entries, delta bases, pack
+# trailers, index tables and hex all read it from the repository's format.
+
+use std.compat.sha1;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view.View;
+use std.types.view.view_eq_str;
+
+# the widest id any format produces
+pub val MAX_SIZE: usize = 32;
+
+# hashes `head` followed by `body` into `out`, which holds the format's size.
+# an object's id is the hash of its header and its content, and a pack's
+# trailer the hash of everything before it with an empty body.
+pub def HashFun: fun(*u8, usize, *u8, usize, *u8);
+
+# ---
+# name: the name git spells it with, in `object-format=` and in repository config
+# size: bytes in an id
+# hash: the hash over two consecutive parts
+pub rec Format {
+    name: str;
+    size: usize;
+    hash: HashFun;
+}
+
+fun sha1_parts(head: *u8, head_len: usize, body: *u8, body_len: usize, out: *u8) {
+    var s: sha1.State = sha1.make();
+    sha1.update(?s, head, head_len);
+    sha1.update(?s, body, body_len);
+    sha1.final(?s, out);
+}
+
+pub val SHA1: Format = Format{name: "sha1", size: 20, hash: sha1_parts};
+
+val FORMAT_COUNT: usize                 = 1;
+val FORMATS:      [FORMAT_COUNT]*Format = [FORMAT_COUNT]*Format{?SHA1};
+
+# the format git calls `name`, or nil when this library has none by that name
+pub fun named(name: View) *Format {
+    var i: usize = 0;
+    for (i < FORMAT_COUNT) {
+        if (view_eq_str(name, FORMATS[i].name)) { ret FORMATS[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}

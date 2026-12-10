@@ -1,0 +1,95 @@
+# git's delta encoding: a result built from copies out of a base and inserted bytes
+
+use git.error;
+use git.error.Error;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the sizes a delta opens with
+# ---
+# base:   the size the base must have
+# result: the size of what the delta builds
+# start:  where the instructions begin
+pub rec Header {
+    base:   usize;
+    result: usize;
+    start:  usize;
+}
+
+fun varint(p: *u8, len: usize, at: *usize, out: *usize) bool {
+    var value: u64 = 0;
+    var shift: u64 = 0;
+    for (@at < len) {
+        val b: u8 = p[@at];
+        @at = @at + 1;
+        if (shift > 56) { ret false; }
+        value = value | ((b & 0x7f)::u64 << shift);
+        shift = shift + 7;
+        if ((b & 0x80) == 0) {
+            @out = value::usize;
+            ret true;
+        }
+    }
+    ret false;
+}
+
+pub fun header(delta: *u8, len: usize, out: *Header) bool {
+    var at: usize = 0;
+    var h:  Header;
+    if (!varint(delta, len, ?at, ?h.base))   { ret false; }
+    if (!varint(delta, len, ?at, ?h.result)) { ret false; }
+    h.start = at;
+    @out    = h;
+    ret true;
+}
+
+fun corrupt(what: str) err[Error] {
+    ret err[Error].err{Error.corrupt{error.message(what)}};
+}
+
+# builds the delta's result from `base` into `out`, which holds `h.result` bytes
+pub fun apply(base: *u8, base_len: usize, delta: *u8, delta_len: usize, h: Header, out: *u8) err[Error] {
+    if (base_len != h.base) { ret corrupt("delta base size"); }
+    var at:  usize = h.start;
+    var put: usize = 0;
+    for (at < delta_len) {
+        val op: u8 = delta[at];
+        at = at + 1;
+        if ((op & 0x80) != 0) {
+            var offset: usize = 0;
+            var size:   usize = 0;
+            var bit:    u8    = 0;
+            for (bit < 7) {
+                if ((op & (1u8 << bit)) != 0) {
+                    if (at >= delta_len) { ret corrupt("delta copy cut short"); }
+                    val b: usize = delta[at]::usize;
+                    at = at + 1;
+                    if (bit < 4) { offset = offset | (b << (bit::usize * 8)); }
+                    or           { size = size | (b << ((bit - 4)::usize * 8)); }
+                }
+                bit = bit + 1;
+            }
+            if (size == 0) { size = 0x10000; }
+            if (offset > base_len || size > base_len - offset || size > h.result - put) {
+                ret corrupt("delta copy out of range");
+            }
+            memory.copy[u8](?out[put], ?base[offset], size);
+            put = put + size;
+        }
+        or (op != 0) {
+            val size: usize = op::usize;
+            if (size > delta_len - at || size > h.result - put) { ret corrupt("delta insert out of range"); }
+            memory.copy[u8](?out[put], ?delta[at], size);
+            at  = at + size;
+            put = put + size;
+        }
+        or { ret corrupt("delta opcode zero"); }
+    }
+    if (put != h.result) { ret corrupt("delta result size"); }
+    ret err[Error].ok{};
+}

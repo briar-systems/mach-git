@@ -1,0 +1,293 @@
+# writing a commit's tree into a directory, with the modes git records
+#
+# names come from the pack, so each is checked before it reaches the file
+# system: no separators, no `.` or `..`, no `.git`, and nothing already at
+# its path. the destination starts empty and only this writes into it, so an
+# existing path is a tree naming one entry twice, never something to replace
+# or write through.
+
+use git.error;
+use git.error.Error;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use git.object;
+use git.object.Object;
+use git.store;
+use git.store.Store;
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view;
+
+# deeper than any real tree, and short of what the stack holds
+val MAX_DEPTH: usize = 512;
+
+# the modes a tree entry has, as git writes them
+pub def Mode: u32;
+pub val FILE:       Mode = 0o100644;
+pub val EXECUTABLE: Mode = 0o100755;
+pub val SYMLINK:    Mode = 0o120000;
+pub val DIRECTORY:  Mode = 0o040000;
+pub val GITLINK:    Mode = 0o160000;
+# an old git's group-writable file, read as a plain file
+val GROUP_FILE: Mode = 0o100664;
+
+# one entry of a tree
+# ---
+# mode: its mode
+# name: its name, pointing into the tree's bytes
+# id:   the object it names
+pub rec Entry {
+    mode: Mode;
+    name: View;
+    id:   Id;
+}
+
+# steps through a tree's entries
+pub rec Cursor {
+    data:   *u8;
+    len:    usize;
+    at:     usize;
+    format: *Format;
+}
+
+pub fun cursor(tree: Object, f: *Format) Cursor {
+    ret Cursor{data: tree.data, len: tree.len, at: 0, format: f};
+}
+
+fun malformed() err[Error] {
+    ret err[Error].err{Error.corrupt{error.message("tree entry")}};
+}
+
+# reads the next entry into `out`, false at the end
+pub fun next(c: *Cursor, out: *Entry, failed: *err[Error]) bool {
+    @failed = err[Error].ok{};
+    if (c.at >= c.len) { ret false; }
+    var mode: u32   = 0;
+    var pos:  usize = c.at;
+    for (pos < c.len && c.data[pos] != ' ') {
+        val d: u8 = c.data[pos];
+        if (d < '0' || d > '7' || mode > 0o777777) {
+            @failed = malformed();
+            ret false;
+        }
+        mode = (mode << 3) | (d - '0')::u32;
+        pos  = pos + 1;
+    }
+    if (pos == c.at || pos >= c.len) {
+        @failed = malformed();
+        ret false;
+    }
+    pos = pos + 1;
+    val name_start: usize = pos;
+    for (pos < c.len && c.data[pos] != 0) { pos = pos + 1; }
+    if (pos >= c.len || c.format.size > c.len - pos - 1) {
+        @failed = malformed();
+        ret false;
+    }
+    out.mode = mode;
+    out.name = view(?c.data[name_start], pos - name_start);
+    out.id   = id.of(?c.data[pos + 1], c.format.size);
+    c.at     = pos + 1 + c.format.size;
+    ret true;
+}
+
+fun lower(c: u8) u8 {
+    if (c >= 'A' && c <= 'Z') { ret c + 32; }
+    ret c;
+}
+
+# a name that may become one path component
+pub fun safe_name(name: View) bool {
+    if (name.len == 0)                                               { ret false; }
+    if (name.len == 1 && name.data[0] == '.')                        { ret false; }
+    if (name.len == 2 && name.data[0] == '.' && name.data[1] == '.') { ret false; }
+    if (name.len == 4 && name.data[0] == '.' && lower(name.data[1]) == 'g'
+        && lower(name.data[2]) == 'i' && lower(name.data[3]) == 't') {
+        ret false;
+    }
+    var i: usize = 0;
+    for (i < name.len) {
+        if (name.data[i] == '/' || name.data[i] == '\\' || name.data[i] == 0) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the tree a commit records
+pub fun commit_tree(commit: Object, f: *Format, out: *Id) err[Error] {
+    val hex: usize = f.size * 2;
+    if (commit.len < 5 + hex + 1 || commit.data[0] != 't' || commit.data[1] != 'r'
+        || commit.data[2] != 'e' || commit.data[3] != 'e' || commit.data[4] != ' '
+        || commit.data[5 + hex] != '\n' || !id.parse(?commit.data[5], hex, f.size, out)) {
+        ret err[Error].err{Error.corrupt{error.message("commit has no tree line")}};
+    }
+    ret err[Error].ok{};
+}
+
+rec Writer {
+    store: *Store;
+    a:     *A.Allocator;
+    # the current path, nul-terminated
+    path: Vector[u8];
+}
+
+fun io(e: io_error.Error) err[Error] {
+    ret err[Error].err{Error.io{e}};
+}
+
+fun path_str(w: *Writer) str {
+    ret vector.items[u8](?w.path).data::str;
+}
+
+# appends `/name` to the path and returns the length to cut back to
+fun enter(w: *Writer, name: View, mark: *usize) err[Error] {
+    @mark = vector.length[u8](?w.path) - 1;
+    val popped: opt[u8] = vector.pop[u8](?w.path);
+    var parts:  [2]View = [2]View{view("/", 1), name};
+    var p:      usize   = 0;
+    for (p < 2) {
+        var i: usize = 0;
+        for (i < parts[p].len) {
+            val pushed: res[usize, A.Error] = vector.push[u8](?w.path, parts[p].data[i]);
+            if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+    val ended: res[usize, A.Error] = vector.push[u8](?w.path, 0);
+    if (sel ended.err) { ret err[Error].err{Error.alloc{ended.err}}; }
+    ret err[Error].ok{};
+}
+
+fun leave(w: *Writer, mark: usize) {
+    vector.truncate[u8](?w.path, mark);
+    vector.push[u8](?w.path, 0);
+}
+
+fun write_entry(w: *Writer, e: *Entry, depth: usize) err[Error] {
+    if (!safe_name(e.name)) { ret err[Error].err{Error.path{error.message_with("", e.name)}}; }
+    var mark:    usize      = 0;
+    val entered: err[Error] = enter(w, e.name, ?mark);
+    if (sel entered.err) { ret entered; }
+    fin { leave(w, mark); }
+    val p:     str                       = path_str(w);
+    val there: res[bool, io_error.Error] = fs.exists(p);
+    if (sel there.err) { ret io(there.err); }
+    if (there.ok)      { ret err[Error].err{Error.path{error.message_with("entry named twice: ", e.name)}}; }
+    if (e.mode == DIRECTORY) {
+        val made: err[io_error.Error] = fs.create_dir(p, 0o755);
+        if (sel made.err) { ret io(made.err); }
+        ret write_tree(w, ?e.id, depth + 1);
+    }
+    # a submodule's commit is another repository's, so it is an empty directory
+    if (e.mode == GITLINK) {
+        val made: err[io_error.Error] = fs.create_dir(p, 0o755);
+        if (sel made.err) { ret io(made.err); }
+        ret err[Error].ok{};
+    }
+    var blob: Object;
+    val read: err[Error] = store.read_kind(w.store, ?e.id, object.BLOB, ?blob);
+    if (sel read.err) { ret read; }
+    if (e.mode == SYMLINK) {
+        var target: Vector[u8] = vector.init[u8](w.a);
+        fin { vector.dnit[u8](?target); }
+        var i: usize = 0;
+        for (i < blob.len) {
+            if (blob.data[i] == 0) { ret err[Error].err{Error.corrupt{error.message("symlink target holds a nul")}}; }
+            val pushed: res[usize, A.Error] = vector.push[u8](?target, blob.data[i]);
+            if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+            i = i + 1;
+        }
+        val ended: res[usize, A.Error] = vector.push[u8](?target, 0);
+        if (sel ended.err) { ret err[Error].err{Error.alloc{ended.err}}; }
+        val linked: err[io_error.Error] = fs.symlink(vector.items[u8](?target).data::str, p);
+        if (sel linked.err) { ret io(linked.err); }
+        ret err[Error].ok{};
+    }
+    var mode: i32 = 0o644;
+    if (e.mode == EXECUTABLE) { mode = 0o755; }
+    or (e.mode != FILE && e.mode != GROUP_FILE) {
+        ret err[Error].err{Error.corrupt{error.message_with("tree entry mode of ", e.name)}};
+    }
+    val wrote: err[fs.FsError] = fs.write_bytes(p, blob.data, blob.len, mode);
+    if (sel wrote.err) {
+        if (sel wrote.err.io) { ret io(wrote.err.io); }
+        ret io(io_error.make(io_error.IO, io_error.OP_WRITE));
+    }
+    ret err[Error].ok{};
+}
+
+fun write_tree(w: *Writer, tree_id: *Id, depth: usize) err[Error] {
+    if (depth > MAX_DEPTH) { ret err[Error].err{Error.corrupt{error.message("tree nested too deeply")}}; }
+    var tree: Object;
+    val read: err[Error] = store.read_kind(w.store, tree_id, object.TREE, ?tree);
+    if (sel read.err) { ret read; }
+    var c:      Cursor = cursor(tree, w.store.format);
+    var e:      Entry;
+    var failed: err[Error];
+    for (next(?c, ?e, ?failed)) {
+        val wrote: err[Error] = write_entry(w, ?e, depth);
+        if (sel wrote.err) { ret wrote; }
+    }
+    ret failed;
+}
+
+# a directory that does not exist is made, one that does must be empty
+fun prepare(a: *A.Allocator, dir: str) err[Error] {
+    val there: res[bool, io_error.Error] = fs.exists(dir);
+    if (sel there.err) { ret io(there.err); }
+    if (!there.ok) {
+        val made: err[fs.FsError] = fs.create_dir_all(a, dir, 0o755);
+        if (sel made.err) {
+            if (sel made.err.io) { ret io(made.err.io); }
+            ret io(io_error.make(io_error.IO, io_error.OP_CREATE));
+        }
+        ret err[Error].ok{};
+    }
+    var listing: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(a, dir);
+    if (sel listing.err) {
+        if (sel listing.err.io) { ret io(listing.err.io); }
+        ret io(io_error.make(io_error.IO, io_error.OP_READ));
+    }
+    val count: usize = vector.length[fs.Listed](?listing.ok);
+    fs.listed_dnit(?listing.ok);
+    if (count != 0) { ret err[Error].err{Error.destination{error.message("exists and is not empty")}}; }
+    ret err[Error].ok{};
+}
+
+# writes the tree of `commit` into `dir`, which is made when it does not exist
+# and must be empty when it does
+pub fun materialise(s: *Store, a: *A.Allocator, commit: *Id, dir: str) err[Error] {
+    var c:    Object;
+    val read: err[Error] = store.read_kind(s, commit, object.COMMIT, ?c);
+    if (sel read.err) { ret read; }
+    var root:   Id;
+    val parsed: err[Error] = commit_tree(c, s.format, ?root);
+    if (sel parsed.err) { ret parsed; }
+    val ready: err[Error] = prepare(a, dir);
+    if (sel ready.err) { ret ready; }
+    var w: Writer = Writer{store: s, a: a, path: vector.init[u8](a)};
+    fin { vector.dnit[u8](?w.path); }
+    val n: usize = str_len(dir);
+    var i: usize = 0;
+    for (i <= n) {
+        val pushed: res[usize, A.Error] = vector.push[u8](?w.path, dir[i]);
+        if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+        i = i + 1;
+    }
+    ret write_tree(?w, ?root, 0);
+}
