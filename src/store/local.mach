@@ -5,6 +5,7 @@
 # is read into memory the first time one of its objects is wanted.
 
 use I: deflate.inflate;
+use deflate.zlib;
 use git.error;
 use git.error.Error;
 use git.format.Format;
@@ -16,7 +17,6 @@ use git.pack;
 use git.repository;
 use git.repository.Repository;
 use git.store.Store;
-use git.zstream;
 use A: std.allocator;
 use std.allocator.arena;
 use std.collections.map;
@@ -66,7 +66,7 @@ rec Local {
     ar:      arena.Arena;
     a:       A.Allocator;
     repo:    *Repository;
-    inf:     I.Inflater;
+    inf:     zlib.Decompressor;
     packs:   Vector[Indexed];
     # objects already read and verified
     seen:  Map[Id, Object];
@@ -188,16 +188,18 @@ fun loose(l: *Local, wanted: *Id, out: *Object, found: *bool) err[Error] {
         ret err[Error].err{repository.from_fs(file.err)};
     }
     @found = true;
-    val src:    *u8               = vector.items[u8](?file.ok).data;
-    val n:      usize             = vector.length[u8](?file.ok);
-    var head:   [64]u8;
-    val peeked: res[usize, Error] = zstream.inflate_prefix(?l.inf, src, n, ?head[0], 64);
-    if (sel peeked.err) { ret err[Error].err{peeked.err}; }
+    val src: *u8   = vector.items[u8](?file.ok).data;
+    val n:   usize = vector.length[u8](?file.ok);
+    # the header, read before the size is known; the whole stream is read again
+    var head: [64]u8;
+    zlib.reset(?l.inf);
+    val peeked: res[I.Progress, I.InflateError] = zlib.decompress(?l.inf, src, n, ?head[0], 64);
+    if (sel peeked.err) { ret corrupt("loose object stream"); }
     var space: usize = 0;
-    for (space < peeked.ok && head[space] != ' ') { space = space + 1; }
+    for (space < peeked.ok.written && head[space] != ' ') { space = space + 1; }
     var nul: usize = space;
-    for (nul < peeked.ok && head[nul] != 0) { nul = nul + 1; }
-    if (nul >= peeked.ok || space == 0 || nul == space + 1) { ret corrupt("loose object header"); }
+    for (nul < peeked.ok.written && head[nul] != 0) { nul = nul + 1; }
+    if (nul >= peeked.ok.written || space == 0 || nul == space + 1) { ret corrupt("loose object header"); }
     val kind: object.Kind = object.kind_named(view(?head[0], space));
     if (kind == object.NONE) { ret corrupt("loose object type"); }
     var size: usize = 0;
@@ -210,7 +212,7 @@ fun loose(l: *Local, wanted: *Id, out: *Object, found: *bool) err[Error] {
     val total: usize             = nul + 1 + size;
     val buf:   res[*u8, A.Error] = A.allocate[u8](?l.a, total);
     if (sel buf.err) { ret err[Error].err{Error.alloc{buf.err}}; }
-    val inflated: res[usize, Error] = zstream.inflate_exact(?l.inf, src, n, buf.ok, total);
+    val inflated: res[usize, Error] = pack.inflate_stream(?l.inf, src, n, buf.ok, total);
     if (sel inflated.err) { ret err[Error].err{inflated.err}; }
     @out = Object{kind: kind, data: ?buf.ok[nul + 1], len: size};
     ret err[Error].ok{};
@@ -265,7 +267,7 @@ fun release(l: *Local) {
         i = i + 1;
     }
     map.dnit[Id, Object](?l.seen);
-    I.dnit(?l.inf);
+    zlib.dnit(?l.inf);
     arena.dnit(?l.ar);
     val backing: *A.Allocator = l.backing;
     A.deallocate[Local](backing, l, 1);
@@ -327,7 +329,7 @@ pub fun open(a: *A.Allocator, repo: *Repository, out: *Store) err[Error] {
         ret err[Error].err{Error.alloc{began.err}};
     }
     arena.allocator(?l.a, ?l.ar);
-    val inf: res[I.Inflater, I.InflateError] = I.init(?l.a);
+    val inf: res[zlib.Decompressor, I.InflateError] = zlib.init(?l.a);
     if (sel inf.err) {
         arena.dnit(?l.ar);
         A.deallocate[Local](a, l, 1);

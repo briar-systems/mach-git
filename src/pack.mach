@@ -5,6 +5,7 @@
 # in the ids it has computed so far, a repository through its whole store.
 
 use I: deflate.inflate;
+use deflate.zlib;
 use git.delta;
 use git.error;
 use git.error.Error;
@@ -13,7 +14,6 @@ use git.id;
 use git.id.Id;
 use git.object;
 use git.object.Object;
-use git.zstream;
 use A: std.allocator;
 use std.collections.map;
 use std.collections.map.Map;
@@ -94,6 +94,37 @@ pub fun entry(f: *Format, data: *u8, len: usize, at: usize, out: *Entry) err[Err
     ret err[Error].ok{};
 }
 
+# inflates the zlib stream at the start of `src` into `dst`, which must be
+# exactly its inflated size, and returns how many bytes of `src` it occupies.
+# a pack records each entry's inflated size and never its compressed one, so
+# the next entry starts where this stream ends.
+pub fun inflate_stream(z: *zlib.Decompressor, src: *u8, src_len: usize, dst: *u8, dst_len: usize) res[usize, Error] {
+    zlib.reset(z);
+    var pos:     usize = 0;
+    var written: usize = 0;
+    var spare:   [1]u8;
+    for (!zlib.is_done(z)) {
+        # past the declared size, one spare byte lets the stream's end be read,
+        # and catches a stream longer than its entry said
+        var out:  *u8   = ?dst[written];
+        var room: usize = dst_len - written;
+        if (room == 0) {
+            out  = ?spare[0];
+            room = 1;
+        }
+        val step: res[I.Progress, I.InflateError] = zlib.decompress(z, ?src[pos], src_len - pos, out, room);
+        if (sel step.err) { ret res[usize, Error].err{Error.corrupt{error.message("zlib stream")}}; }
+        pos = pos + step.ok.consumed;
+        if (step.ok.written > 0) {
+            if (written == dst_len) { ret res[usize, Error].err{Error.corrupt{error.message("object larger than its entry")}}; }
+            written = written + step.ok.written;
+        }
+        if (step.ok.status == I.NEED_INPUT) { ret res[usize, Error].err{Error.corrupt{error.message("zlib stream cut short")}}; }
+    }
+    if (written != dst_len) { ret res[usize, Error].err{Error.corrupt{error.message("object smaller than its entry")}}; }
+    ret res[usize, Error].ok{pos};
+}
+
 # finds a REF_DELTA's base by id
 pub def BaseFun: fun(ptr, *Id, *Object) err[Error];
 
@@ -102,7 +133,7 @@ pub def BaseFun: fun(ptr, *Id, *Object) err[Error];
 # data:     the whole pack
 # len:      its length
 # a:        where inflated entries and resolved objects live, for the pack's life
-# inf:      the inflater every entry is read with
+# inf:      the decoder every entry is read with
 # resolved: objects by the offset of their entry
 # inflated: delta data a scan already inflated, by offset
 # base_ctx: state for `base`
@@ -112,14 +143,14 @@ pub rec Pack {
     data:     *u8;
     len:      usize;
     a:        *A.Allocator;
-    inf:      *I.Inflater;
+    inf:      *zlib.Decompressor;
     resolved: Map[usize, Object];
     inflated: Map[usize, Object];
     base_ctx: ptr;
     base:     BaseFun;
 }
 
-pub fun init(p: *Pack, f: *Format, data: *u8, len: usize, a: *A.Allocator, inf: *I.Inflater, base_ctx: ptr, base: BaseFun) {
+pub fun init(p: *Pack, f: *Format, data: *u8, len: usize, a: *A.Allocator, inf: *zlib.Decompressor, base_ctx: ptr, base: BaseFun) {
     p.format   = f;
     p.data     = data;
     p.len      = len;
@@ -148,7 +179,7 @@ pub fun inflate(p: *Pack, e: *Entry, out: **u8, used: *usize) err[Error] {
         if (sel got.err) { ret alloc_failed(got.err); }
         bytes = got.ok;
     }
-    val took: res[usize, Error] = zstream.inflate_exact(p.inf, ?p.data[e.data], p.len - e.data, bytes, e.size);
+    val took: res[usize, Error] = inflate_stream(p.inf, ?p.data[e.data], p.len - e.data, bytes, e.size);
     if (sel took.err) { ret err[Error].err{took.err}; }
     @out  = bytes;
     @used = took.ok;

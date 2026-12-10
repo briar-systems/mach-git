@@ -7,6 +7,7 @@
 # pack's trailer is checked before any entry is read.
 
 use I: deflate.inflate;
+use deflate.zlib;
 use git.error;
 use git.error.Error;
 use git.format.Format;
@@ -36,7 +37,7 @@ rec Wire {
     backing: *A.Allocator;
     ar:      arena.Arena;
     a:       A.Allocator;
-    inf:     I.Inflater;
+    inf:     zlib.Decompressor;
     pack:    pack.Pack;
     # every object's id, to the offset of its entry
     ids: MapKeyed[Id, usize];
@@ -71,7 +72,7 @@ fun read(ctx: ptr, wanted: *Id, out: *Object) err[Error] {
 fun release(w: *Wire) {
     pack.dnit(?w.pack);
     map.dnit_keyed[Id, usize](?w.ids);
-    I.dnit(?w.inf);
+    zlib.dnit(?w.inf);
     arena.dnit(?w.ar);
     val backing: *A.Allocator = w.backing;
     A.deallocate[Wire](backing, w, 1);
@@ -185,7 +186,7 @@ pub fun open(a: *A.Allocator, f: *Format, data: *u8, len: usize, out: *Store) er
         ret err[Error].err{Error.alloc{began.err}};
     }
     arena.allocator(?w.a, ?w.ar);
-    val inf: res[I.Inflater, I.InflateError] = I.init(?w.a);
+    val inf: res[zlib.Decompressor, I.InflateError] = zlib.init(?w.a);
     if (sel inf.err) {
         arena.dnit(?w.ar);
         A.deallocate[Wire](a, w, 1);
@@ -237,9 +238,9 @@ fun count_kinds(f: *Format, data: *u8, len: usize, counts: *[8]usize) bool {
     fin { arena.dnit(?ar); }
     var a: A.Allocator;
     arena.allocator(?a, ?ar);
-    val made: res[I.Inflater, I.InflateError] = I.init(?a);
+    val made: res[zlib.Decompressor, I.InflateError] = zlib.init(?a);
     if (sel made.err) { ret false; }
-    var inf: I.Inflater = made.ok;
+    var inf: zlib.Decompressor = made.ok;
     var p:   pack.Pack;
     pack.init(?p, f, data, len, ?a, ?inf, nil, nil);
     var at: usize = 12;
