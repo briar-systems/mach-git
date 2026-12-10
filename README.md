@@ -1,11 +1,10 @@
 # mach-git
 
 A read-only git client for [Mach](https://github.com/briar-systems/mach): list
-a remote's tags and write one commit's tree into a directory, with no git
-binary. It speaks smart HTTP protocol v2 over
+a remote's refs, read named files at a commit, write one commit's tree into a
+directory, and make an empty repository, with no git binary. It speaks smart HTTP protocol v2 over
 [mach-fetch](https://github.com/briar-systems/mach-fetch) and reads local
-repositories through `file://`. There is no push, merge, index, working tree or
-history walk.
+repositories through `file://`. There is no push, merge, index or history walk.
 
 ```mach
 var opened: res[remote.Remote, error.Error] = remote.open(?a, "https://github.com/briar-systems/mach-std",
@@ -14,10 +13,16 @@ if (sel opened.err) { ret 1; }
 var r: remote.Remote = opened.ok;
 fin { remote.close(?r); }
 
-var tags: res[Vector[remote.Tag], error.Error] = remote.tags(?r, ?a);
+var tags: res[Vector[remote.Ref], error.Error] = remote.tags(?r, ?a);
 if (sel tags.err) { ret 2; }
-fin { remote.tags_dnit(?a, ?tags.ok); }
-# each tag is a name and the commit it peels to, ordered by name
+fin { remote.refs_dnit(?a, ?tags.ok); }
+# each ref is a name and the commit it peels to, ordered by name. remote.refs
+# lists any prefix, such as refs/heads/
+
+# two fetches whatever the count: trees without blobs, then the named blobs
+var read: remote.FileRead = remote.FileRead{commit: commit, path: "mach.toml"};
+val got: err[error.Error] = remote.files(?r, ?a, ?read, 1);
+fin { remote.files_dnit(?a, ?read, 1); }
 
 val wrote: err[error.Error] = remote.fetch(?r, ?commit, "dep/std");
 ```
@@ -27,9 +32,11 @@ Import modules by source path: `use git.remote;`, `use git.error;`.
 ## Design
 
 - **Transports** are rows of a scheme table, each a member of
-  `git.transport.Transport`: open from a url, list tags, fetch one commit into
-  an object store. `https://` and `http://` are smart HTTP v2 (`ls-refs` with
-  `peel`, then a depth 1 `fetch` of one `want`). `file://` reads a repository
+  `git.transport.Transport`: open from a url, list refs under a prefix, and
+  fetch into an object store one commit with its tree, commits with their trees
+  and no blobs, or objects by id. `https://` is smart HTTP v2 (`ls-refs` with
+  `peel` and `ref-prefix`, then `fetch` at depth 1, with `filter blob:none`
+  for trees alone when the server offers it). `file://` reads a repository
   in place. `ssh://`, `git://` and `host:path` are refused with an error naming
   the transport they would need.
 - **Object stores** (`git.store.Store`) return an object only once its content
@@ -43,6 +50,9 @@ Import modules by source path: `use git.remote;`, `use git.error;`.
   submodule as an empty directory. A name that is empty, `.`, `..`, `.git`, or
   holds a separator is refused, and so is an entry whose path already exists.
   The destination is created, or must be empty.
+- **Repositories** made by `git.repository.init` are a `.git` with no objects
+  and HEAD naming an unborn branch, which the git cli reads as a fresh
+  `git init`.
 - **Errors** are values (`git.error.Error`), carrying the server's own message
   from an `ERR` line or the error sideband.
 

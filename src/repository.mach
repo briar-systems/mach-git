@@ -11,6 +11,7 @@ use fs:       std.filesystem;
 use io_error: std.io.error;
 use std.text.string.str_free;
 use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.error.err;
 use std.types.path;
 use std.types.result.res;
@@ -18,6 +19,7 @@ use std.types.size.usize;
 use std.types.string.StrError;
 use std.types.string.str;
 use std.types.string.str_join;
+use std.types.string.str_len;
 use std.types.view.View;
 use std.types.view.view;
 
@@ -151,4 +153,100 @@ pub fun open(a: *A.Allocator, dir: str, out: *Repository) err[Error] {
 pub fun close(r: *Repository) {
     if (r.gitdir != nil) { str_free(r.a, r.gitdir); }
     r.gitdir = nil;
+}
+
+# the directories an empty repository holds, under its git directory
+val SKELETON_COUNT: usize               = 5;
+val SKELETON:       [SKELETON_COUNT]str = [SKELETON_COUNT]str{"objects/info", "objects/pack", "refs/heads", "refs/tags", "info"};
+
+val CONFIG: str = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+
+# whether `name` may be a branch: git's rules for a ref name's component path
+fun branch_name(name: str) bool {
+    val n: usize = str_len(name);
+    if (n == 0 || name[0] == '/' || name[0] == '-' || name[n - 1] == '/' || name[n - 1] == '.') { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        val c: u8 = name[i];
+        if (c <= ' ' || c == 0x7f || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\') { ret false; }
+        if (i + 1 < n) {
+            val d: u8 = name[i + 1];
+            if ((c == '.' && d == '.') || (c == '/' && d == '/') || (c == '@' && d == '{') || (c == '/' && d == '.')) { ret false; }
+        }
+        i = i + 1;
+    }
+    ret name[0] != '.';
+}
+
+fun write_text(a: *A.Allocator, gitdir: str, rest: str, text: str) err[Error] {
+    val p: res[str, StrError] = str_join(a, gitdir, "/", rest);
+    if (sel p.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    fin { str_free(a, p.ok); }
+    val wrote: err[fs.FsError] = fs.write_bytes(p.ok, text::*u8, str_len(text), 0o644);
+    if (sel wrote.err) { ret err[Error].err{from_fs(wrote.err)}; }
+    ret err[Error].ok{};
+}
+
+# writes an empty repository whose work tree is `dir`, made when it does not
+# exist: its `.git` with no objects and no refs, and HEAD naming the unborn
+# branch `branch`. a `.git` already in `dir` is refused, never written over.
+pub fun init(a: *A.Allocator, dir: str, branch: str) err[Error] {
+    if (!branch_name(branch)) { ret err[Error].err{Error.path{error.message_with("not a branch name: ", view(branch, str_len(branch)))}}; }
+    val gitdir: res[str, StrError] = str_join(a, dir, "/.git");
+    if (sel gitdir.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    fin { str_free(a, gitdir.ok); }
+    val there: res[bool, io_error.Error] = fs.exists(gitdir.ok);
+    if (sel there.err) { ret err[Error].err{Error.io{there.err}}; }
+    if (there.ok)      { ret err[Error].err{Error.destination{error.message("already holds a .git")}}; }
+    var i: usize = 0;
+    for (i < SKELETON_COUNT) {
+        val p: res[str, StrError] = str_join(a, gitdir.ok, "/", SKELETON[i]);
+        if (sel p.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        val made: err[fs.FsError] = fs.create_dir_all(a, p.ok, 0o755);
+        str_free(a, p.ok);
+        if (sel made.err) { ret err[Error].err{from_fs(made.err)}; }
+        i = i + 1;
+    }
+    val config: err[Error] = write_text(a, gitdir.ok, "config", CONFIG);
+    if (sel config.err) { ret config; }
+    val head: res[str, StrError] = str_join(a, "ref: refs/heads/", branch, "\n");
+    if (sel head.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    fin { str_free(a, head.ok); }
+    ret write_text(a, gitdir.ok, "HEAD", head.ok);
+}
+
+#[testing]
+use git.fixture;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std_format: std.format;
+#[testing]
+use std.io.writer;
+
+# the git cli reads what init writes as an empty repository on the named branch
+test repository__init_is_an_empty_repository {
+    var a: A.Allocator;
+    page.make(?a);
+    if (!fixture.have_git()) { ret 77; }
+    var fx: fixture.Fixture;
+    if (!fixture.empty(?a, "init", ?fx)) { ret 1; }
+    var out:  [2048]u8;
+    val dir:  str        = fixture.path(?fx, "work", ?out[0]);
+    val made: err[Error] = init(?a, dir, "trunk");
+    if (sel made.err) { ret 2; }
+    var cmd: [4096]u8;
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
+    std_format.format(?w, "cd '{}' && test \"$(git symbolic-ref HEAD)\" = refs/heads/trunk && test -z \"$(git status --porcelain)\" && git fsck > /dev/null 2>&1 && ! git rev-parse -q --verify HEAD", dir);
+    cmd[mem.len] = 0;
+    if (!fixture.run(?cmd[0])) { ret 3; }
+    # a second init into the same directory is refused
+    val again: err[Error] = init(?a, dir, "trunk");
+    if (!sel again.err)             { ret 4; }
+    if (!sel again.err.destination) { ret 5; }
+    val bad: err[Error] = init(?a, dir, "no..dots");
+    if (!sel bad.err)      { ret 6; }
+    if (!sel bad.err.path) { ret 7; }
+    ret 0;
 }

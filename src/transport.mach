@@ -1,9 +1,10 @@
 # the transport contract: how a remote is reached, one member per kind of url
 #
-# a member opens from a url, lists tags, and turns one wanted commit into a
-# store holding at least that commit's tree. smart http over mach-fetch and a
+# a member opens from a url, lists refs under a prefix, and turns wanted
+# objects into a store: one commit with its whole tree, commits with their
+# trees and no blobs, or named objects alone. smart http over mach-fetch and a
 # local repository are the members today. a later one (ssh, an archive served
-# over http) fills the same four functions and a row in remote's scheme table.
+# over http) fills the same functions and a row in remote's scheme table.
 
 use git.error.Error;
 use git.format.Format;
@@ -41,47 +42,55 @@ pub fun options(trust: *cert.TrustStore) Options {
     ret Options{trust: trust, timeout_ns: DEFAULT_TIMEOUT_NS, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES};
 }
 
-# one tag: its name under refs/tags/ and the commit it peels to
+# one ref: its name after the prefix it was listed under, and what it peels to
 # ---
-# name: the tag's name, owned by the allocator the list was made with
-# id:   the object the tag finally names, a commit for any release tag
-pub rec Tag {
+# name: the ref's name past the prefix, owned by the allocator the list was made with
+# id:   the object the ref finally names, a commit for any release tag or branch
+pub rec Ref {
     name: str;
     id:   Id;
 }
 
 # opens a remote at `url` into `state` and reports its object format
 pub def OpenFun: fun(*A.Allocator, View, *Options, *ptr, **Format) err[Error];
-# appends the remote's tags to the list, names allocated from the allocator
-pub def TagsFun: fun(ptr, *A.Allocator, *Vector[Tag]) err[Error];
+# appends the remote's refs whose full names start with the prefix, peeled,
+# names allocated from the allocator and ordered by name
+pub def RefsFun: fun(ptr, *A.Allocator, View, *Vector[Ref]) err[Error];
 # opens a store holding at least the commit `id` and its tree
 pub def FetchFun: fun(ptr, *Id, *Store) err[Error];
-pub def CloseFun: fun(ptr);
+# opens a store holding at least each of the `count` commits and every tree
+# they record, blobs not required
+pub def TreesFun: fun(ptr, *Id, usize, *Store) err[Error];
+# opens a store holding at least each of the `count` objects
+pub def ObjectsFun: fun(ptr, *Id, usize, *Store) err[Error];
+pub def CloseFun:   fun(ptr);
 
 pub rec Transport {
-    name:  str;
-    open:  OpenFun;
-    tags:  TagsFun;
-    fetch: FetchFun;
-    close: CloseFun;
+    name:    str;
+    open:    OpenFun;
+    refs:    RefsFun;
+    fetch:   FetchFun;
+    trees:   TreesFun;
+    objects: ObjectsFun;
+    close:   CloseFun;
 }
 
-fun by_name(a: *Tag, b: *Tag) i64 {
+fun by_name(a: *Ref, b: *Ref) i64 {
     ret str_compare(a.name, b.name);
 }
 
-# orders a tag list by name, as every member reports it
-pub fun sort_tags(tags: *Vector[Tag]) {
-    sort.sort_by[Tag](vector.items[Tag](tags).data, vector.length[Tag](tags), by_name);
+# orders a ref list by name, as every member reports it
+pub fun sort_refs(refs: *Vector[Ref]) {
+    sort.sort_by[Ref](vector.items[Ref](refs).data, vector.length[Ref](refs), by_name);
 }
 
-# releases a tag list and every name in it
-pub fun tags_dnit(a: *A.Allocator, tags: *Vector[Tag]) {
+# releases a ref list and every name in it
+pub fun refs_dnit(a: *A.Allocator, refs: *Vector[Ref]) {
     var i: usize = 0;
-    for (i < vector.length[Tag](tags)) {
-        val t: opt[*Tag] = vector.get[Tag](tags, i);
+    for (i < vector.length[Ref](refs)) {
+        val t: opt[*Ref] = vector.get[Ref](refs, i);
         if (sel t.some) { str_free(a, t.some.name); }
         i = i + 1;
     }
-    vector.dnit[Tag](tags);
+    vector.dnit[Ref](refs);
 }

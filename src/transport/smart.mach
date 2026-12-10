@@ -1,5 +1,6 @@
-# smart http, protocol v2, over mach-fetch's https: `ls-refs` for tags and a depth 1
-# `fetch` of one wanted commit
+# smart http, protocol v2, over mach-fetch's https: `ls-refs` for refs under a
+# prefix, and `fetch` of wanted objects: one commit at depth 1, commits at
+# depth 1 without their blobs, or objects by id
 #
 # opening asks `info/refs` for the server's capabilities, so a server that
 # does not speak v2 is refused before anything else is sent, and its object
@@ -19,7 +20,7 @@ use git.store.Store;
 use git.store.wire;
 use git.transport;
 use git.transport.Options;
-use git.transport.Tag;
+use git.transport.Ref;
 use git.transport.Transport;
 use http.core.field;
 use http.core.method;
@@ -65,6 +66,7 @@ rec Smart {
     # whether the server named its format, which every command then repeats
     format_named:  bool;
     shallow:       bool;
+    filter:        bool;
     loop_open:     bool;
     exchange_open: bool;
 }
@@ -161,7 +163,9 @@ fun capabilities(s: *Smart, body: View) err[Error] {
             for (at < rest.len) {
                 var end: usize = at;
                 for (end < rest.len && rest.data[end] != ' ') { end = end + 1; }
-                if (pkt.is(view(?rest.data[at], end - at), "shallow")) { s.shallow = true; }
+                val word: View = view(?rest.data[at], end - at);
+                if (pkt.is(word, "shallow")) { s.shallow = true; }
+                or (pkt.is(word, "filter"))  { s.filter = true; }
                 at = end + 1;
             }
         }
@@ -249,7 +253,7 @@ fun command(s: *Smart, name: str, out: *Vector[u8]) err[Error] {
 }
 
 # reads one ls-refs line: `<id> <name>` and attributes, one of them `peeled:<id>`
-fun ref_line(s: *Smart, a: *A.Allocator, line: View, out: *Vector[Tag]) err[Error] {
+fun ref_line(s: *Smart, a: *A.Allocator, prefix: View, line: View, out: *Vector[Ref]) err[Error] {
     val hex:   usize = s.format.size * 2;
     var value: Id;
     if (line.len < hex + 2 || line.data[hex] != ' ' || !id.parse(line.data, hex, s.format.size, ?value)) {
@@ -260,8 +264,11 @@ fun ref_line(s: *Smart, a: *A.Allocator, line: View, out: *Vector[Tag]) err[Erro
     for (end < line.len && line.data[end] != ' ') { end = end + 1; }
     var name: View = view(?line.data[at], end - at);
     var rest: View;
-    if (!pkt.after(name, "refs/tags/", ?rest) || rest.len == 0) { ret err[Error].ok{}; }
-    at = end + 1;
+    # the server filters by prefix too, but what it sends is still checked
+    if (name.len <= prefix.len)                                { ret err[Error].ok{}; }
+    if (!memory.equal[u8](name.data, prefix.data, prefix.len)) { ret err[Error].ok{}; }
+    rest = view(?name.data[prefix.len], name.len - prefix.len);
+    at   = end + 1;
     for (at < line.len) {
         end = at;
         for (end < line.len && line.data[end] != ' ') { end = end + 1; }
@@ -273,7 +280,7 @@ fun ref_line(s: *Smart, a: *A.Allocator, line: View, out: *Vector[Tag]) err[Erro
     }
     val copied: res[str, StrError] = str_copy_slice(a, rest.data::str, 0, rest.len);
     if (sel copied.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
-    val pushed: res[usize, A.Error] = vector.push[Tag](out, Tag{name: copied.ok, id: value});
+    val pushed: res[usize, A.Error] = vector.push[Ref](out, Ref{name: copied.ok, id: value});
     if (sel pushed.err) {
         str_free(a, copied.ok);
         ret err[Error].err{Error.alloc{pushed.err}};
@@ -281,7 +288,7 @@ fun ref_line(s: *Smart, a: *A.Allocator, line: View, out: *Vector[Tag]) err[Erro
     ret err[Error].ok{};
 }
 
-fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
+fun refs(state: ptr, a: *A.Allocator, prefix: View, out: *Vector[Ref]) err[Error] {
     val s:    *Smart     = state::*Smart;
     var body: Vector[u8] = vector.init[u8](s.a);
     fin { vector.dnit[u8](?body); }
@@ -289,8 +296,8 @@ fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
     if (sel begun.err) { ret begun; }
     val peel: err[Error] = pkt.write_text(?body, "peel");
     if (sel peel.err) { ret peel; }
-    val prefix: err[Error] = pkt.write_text(?body, "ref-prefix refs/tags/");
-    if (sel prefix.err) { ret prefix; }
+    val asked: err[Error] = pkt.write(?body, "ref-prefix ", prefix);
+    if (sel asked.err) { ret asked; }
     val flushed: err[Error] = pkt.flush(?body);
     if (sel flushed.err) { ret flushed; }
     var answer: View;
@@ -307,12 +314,12 @@ fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
             brk;
         }
         if (line.kind != pkt.DATA) { ret protocol("ls-refs reply"); }
-        val read: err[Error] = ref_line(s, a, pkt.text(line.data), out);
+        val read: err[Error] = ref_line(s, a, prefix, pkt.text(line.data), out);
         if (sel read.err) { ret read; }
     }
     if (sel failed.err) { ret failed; }
     if (!ended)         { ret protocol("ls-refs reply cut short"); }
-    transport.sort_tags(out);
+    transport.sort_refs(out);
     ret err[Error].ok{};
 }
 
@@ -343,8 +350,18 @@ fun unband(r: *pkt.Reader, pack: *u8, out: *usize) err[Error] {
     ret protocol("packfile section cut short");
 }
 
-fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
-    val s:    *Smart     = state::*Smart;
+# the shape of one fetch: its wanted objects, whether commits come at depth 1,
+# and whether blobs are left out
+rec Ask {
+    wanted: *Id;
+    count:  usize;
+    deepen: bool;
+    blobs:  bool;
+}
+
+# fetches what `ask` names into a store over the response buffer, which holds
+# it until the next request
+fun fetch_pack(s: *Smart, ask: Ask, out: *Store) err[Error] {
     var body: Vector[u8] = vector.init[u8](s.a);
     fin { vector.dnit[u8](?body); }
     val begun: err[Error] = command(s, "fetch", ?body);
@@ -353,14 +370,23 @@ fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
     if (sel quiet.err) { ret quiet; }
     val ofs: err[Error] = pkt.write_text(?body, "ofs-delta");
     if (sel ofs.err) { ret ofs; }
-    if (s.shallow) {
+    if (ask.deepen && s.shallow) {
         val deep: err[Error] = pkt.write_text(?body, "deepen 1");
         if (sel deep.err) { ret deep; }
     }
-    var hex: [id.HEX_CAPACITY]u8;
-    id.hex(wanted, ?hex[0]);
-    val want: err[Error] = pkt.write(?body, "want ", view(?hex[0], wanted.size::usize * 2));
-    if (sel want.err) { ret want; }
+    # a server with no filter sends the blobs too, which costs bytes and nothing else
+    if (!ask.blobs && s.filter) {
+        val filtered: err[Error] = pkt.write_text(?body, "filter blob:none");
+        if (sel filtered.err) { ret filtered; }
+    }
+    var i: usize = 0;
+    for (i < ask.count) {
+        var hex: [id.HEX_CAPACITY]u8;
+        id.hex(?ask.wanted[i], ?hex[0]);
+        val want: err[Error] = pkt.write(?body, "want ", view(?hex[0], ask.wanted[i].size::usize * 2));
+        if (sel want.err) { ret want; }
+        i = i + 1;
+    }
     val done: err[Error] = pkt.write_text(?body, "done");
     if (sel done.err) { ret done; }
     val flushed: err[Error] = pkt.flush(?body);
@@ -373,7 +399,7 @@ fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
     var line:   pkt.Line;
     var failed: err[Error];
     # sections other than the pack (acknowledgments, shallow-info, wanted-refs)
-    # end at a delimiter and carry nothing a depth 1 fetch needs
+    # end at a delimiter and carry nothing these fetches need
     for (pkt.next(?r, ?line, ?failed)) {
         if (line.kind != pkt.DATA) { ret protocol("fetch reply ended without a packfile"); }
         if (!pkt.is(pkt.text(line.data), "packfile")) {
@@ -393,4 +419,16 @@ fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
     ret protocol("fetch reply ended without a packfile");
 }
 
-pub val TRANSPORT: Transport = Transport{name: "smart http", open: open, tags: tags, fetch: fetch, close: close};
+fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
+    ret fetch_pack(state::*Smart, Ask{wanted: wanted, count: 1, deepen: true, blobs: true}, out);
+}
+
+fun trees(state: ptr, commits: *Id, count: usize, out: *Store) err[Error] {
+    ret fetch_pack(state::*Smart, Ask{wanted: commits, count: count, deepen: true, blobs: false}, out);
+}
+
+fun objects(state: ptr, wanted: *Id, count: usize, out: *Store) err[Error] {
+    ret fetch_pack(state::*Smart, Ask{wanted: wanted, count: count, deepen: false, blobs: true}, out);
+}
+
+pub val TRANSPORT: Transport = Transport{name: "smart http", open: open, refs: refs, fetch: fetch, trees: trees, objects: objects, close: close};
