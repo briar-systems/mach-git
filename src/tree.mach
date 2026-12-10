@@ -246,6 +246,59 @@ fun write_tree(w: *Writer, tree_id: *Id, depth: usize) err[Error] {
     ret failed;
 }
 
+# finds the regular file at `path` beneath the tree `root`, its components
+# separated by `/`, and writes its blob's id to `out`. found is false when no
+# regular file is there: a component is missing or names something else.
+pub fun file_at(s: *Store, root: *Id, path: View, out: *Id, found: *bool) err[Error] {
+    @found = false;
+    var at:    Id    = @root;
+    var start: usize = 0;
+    var depth: usize = 0;
+    for (start <= path.len) {
+        if (depth > MAX_DEPTH) { ret err[Error].err{Error.corrupt{error.message("tree nested too deeply")}}; }
+        var end: usize = start;
+        for (end < path.len && path.data[end] != '/') { end = end + 1; }
+        val part: View = view(?path.data[start], end - start);
+        if (part.len == 0) { ret err[Error].err{Error.path{error.message_with("an empty component in ", path)}}; }
+        var t:    Object;
+        val read: err[Error] = store.read_kind(s, ?at, object.TREE, ?t);
+        if (sel read.err) { ret read; }
+        val last:   bool   = end == path.len;
+        var c:      Cursor = cursor(t, s.format);
+        var e:      Entry;
+        var failed: err[Error];
+        var hit:    bool   = false;
+        for (next(?c, ?e, ?failed)) {
+            if (e.name.len != part.len || !names_equal(e.name.data, part.data, part.len)) { cnt; }
+            hit = true;
+            brk;
+        }
+        if (sel failed.err) { ret failed; }
+        if (!hit)           { ret err[Error].ok{}; }
+        if (last) {
+            if (e.mode == FILE || e.mode == EXECUTABLE || e.mode == GROUP_FILE) {
+                @out   = e.id;
+                @found = true;
+            }
+            ret err[Error].ok{};
+        }
+        if (e.mode != DIRECTORY) { ret err[Error].ok{}; }
+        at    = e.id;
+        start = end + 1;
+        depth = depth + 1;
+    }
+    ret err[Error].ok{};
+}
+
+fun names_equal(a: *u8, b: *u8, n: usize) bool {
+    var i: usize = 0;
+    for (i < n) {
+        if (a[i] != b[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
 # a directory that does not exist is made, one that does must be empty
 fun prepare(a: *A.Allocator, dir: str) err[Error] {
     val there: res[bool, io_error.Error] = fs.exists(dir);

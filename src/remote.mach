@@ -1,8 +1,13 @@
-# a remote repository: open one from a url, list its tags, fetch one commit's tree
+# a remote repository: open one from a url, list its refs, read files at a
+# commit, fetch one commit's tree
 #
 #     var r: res[remote.Remote, error.Error] = remote.open(?a, url, remote.options(?trust));
-#     var tags: res[Vector[remote.Tag], error.Error] = remote.tags(?r.ok, ?a);
+#     var tags: res[Vector[remote.Ref], error.Error] = remote.tags(?r.ok, ?a);
+#     var heads: res[Vector[remote.Ref], error.Error] = remote.refs(?r.ok, ?a, "refs/heads/");
+#     var read: remote.FileRead = remote.FileRead{commit: tag.id, path: "mach.toml"};
+#     val got: err[error.Error] = remote.files(?r.ok, ?a, ?read, 1);
 #     val wrote: err[error.Error] = remote.fetch(?r.ok, ?tag.id, "dep/std");
+#     remote.files_dnit(?a, ?read, 1);
 #     remote.close(?r.ok);
 #
 # the url's scheme picks the transport from SCHEMES. a scheme with no member
@@ -13,6 +18,8 @@ use git.error.Error;
 use git.format.Format;
 use git.id;
 use git.id.Id;
+use git.object;
+use git.object.Object;
 use git.store;
 use git.store.Store;
 use git.transport;
@@ -23,6 +30,7 @@ use git.tree;
 use A: std.allocator;
 use std.collections.vector;
 use std.collections.vector.Vector;
+use std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -35,9 +43,9 @@ use std.types.view.View;
 use std.types.view.view;
 
 fwd transport.Options;
-fwd transport.Tag;
+fwd transport.Ref;
 fwd transport.options;
-fwd transport.tags_dnit;
+fwd transport.refs_dnit;
 
 # a url prefix and the transport that reads it, or why none does
 # ---
@@ -126,16 +134,138 @@ pub fun close(r: *Remote) {
     r.state = nil;
 }
 
-# the remote's tags, each with the commit it peels to, ordered by name. the
-# list and its names are allocated from `a` and released with tags_dnit.
-pub fun tags(r: *Remote, a: *A.Allocator) res[Vector[transport.Tag], Error] {
-    var list:  Vector[transport.Tag] = vector.init[transport.Tag](a);
-    val found: err[Error]            = r.transport.tags(r.state, a, ?list);
+# the remote's refs whose full names start with `prefix`, such as `refs/heads/`,
+# each named by what follows the prefix with the object it peels to, ordered
+# by name. the list and its names are allocated from `a` and released with
+# refs_dnit.
+pub fun refs(r: *Remote, a: *A.Allocator, prefix: str) res[Vector[Ref], Error] {
+    var list:  Vector[Ref] = vector.init[Ref](a);
+    val found: err[Error]  = r.transport.refs(r.state, a, view(prefix, str_len(prefix)), ?list);
     if (sel found.err) {
-        transport.tags_dnit(a, ?list);
-        ret res[Vector[transport.Tag], Error].err{found.err};
+        transport.refs_dnit(a, ?list);
+        ret res[Vector[Ref], Error].err{found.err};
     }
-    ret res[Vector[transport.Tag], Error].ok{list};
+    ret res[Vector[Ref], Error].ok{list};
+}
+
+# the remote's tags, as refs under refs/tags/
+pub fun tags(r: *Remote, a: *A.Allocator) res[Vector[Ref], Error] {
+    ret refs(r, a, "refs/tags/");
+}
+
+# one file to read at a commit: the caller sets commit and path, files sets the rest
+# ---
+# commit: the commit whose tree is read
+# path:   the file's path in that tree, components separated by `/`
+# found:  whether a regular file is there
+# data:   its bytes when found, allocated from the allocator files was given
+# len:    their length
+pub rec FileRead {
+    commit: Id;
+    path:   str;
+    found:  bool;
+    data:   *u8;
+    len:    usize;
+}
+
+# reads `count` files, each at its own commit, in two fetches whatever the
+# count: the commits and their trees without blobs, then the blobs the paths
+# name. nothing else of a tree is fetched.
+pub fun files(r: *Remote, a: *A.Allocator, reads: *FileRead, count: usize) err[Error] {
+    var i: usize = 0;
+    for (i < count) {
+        reads[i].found = false;
+        reads[i].data  = nil;
+        reads[i].len   = 0;
+        i              = i + 1;
+    }
+    if (count == 0) { ret err[Error].ok{}; }
+    var commits: Vector[Id] = vector.init[Id](a);
+    fin { vector.dnit[Id](?commits); }
+    var blobs: Vector[Id] = vector.init[Id](a);
+    fin { vector.dnit[Id](?blobs); }
+    i = 0;
+    for (i < count) {
+        val pushed: res[usize, A.Error] = vector.push[Id](?commits, reads[i].commit);
+        if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+        i = i + 1;
+    }
+    val located: err[Error] = locate(r, reads, count, ?commits, ?blobs);
+    if (sel located.err)                { ret located; }
+    if (vector.length[Id](?blobs) == 0) { ret err[Error].ok{}; }
+    var s:       Store;
+    val fetched: err[Error] = r.transport.objects(r.state, vector.items[Id](?blobs).data, vector.length[Id](?blobs), ?s);
+    if (sel fetched.err) { ret fetched; }
+    fin { store.close(?s); }
+    var b: usize = 0;
+    i = 0;
+    for (i < count) {
+        val at: usize = i;
+        i = i + 1;
+        if (!reads[at].found) { cnt; }
+        var blob: Object;
+        val read: err[Error] = store.read_kind(?s, ?vector.items[Id](?blobs).data[b], object.BLOB, ?blob);
+        b = b + 1;
+        if (sel read.err) {
+            files_dnit(a, reads, count);
+            ret read;
+        }
+        var size: usize = blob.len;
+        if (size == 0) { size = 1; }
+        val made: res[*u8, A.Error] = A.allocate[u8](a, size);
+        if (sel made.err) {
+            files_dnit(a, reads, count);
+            ret err[Error].err{Error.alloc{made.err}};
+        }
+        memory.copy[u8](made.ok, blob.data, blob.len);
+        reads[at].data = made.ok;
+        reads[at].len  = blob.len;
+    }
+    ret err[Error].ok{};
+}
+
+# marks each read whose path names a regular file and appends its blob's id,
+# in the order of the reads, from a store of the commits' trees
+fun locate(r: *Remote, reads: *FileRead, count: usize, commits: *Vector[Id], blobs: *Vector[Id]) err[Error] {
+    var s:       Store;
+    val fetched: err[Error] = r.transport.trees(r.state, vector.items[Id](commits).data, count, ?s);
+    if (sel fetched.err) { ret fetched; }
+    fin { store.close(?s); }
+    var i: usize = 0;
+    for (i < count) {
+        val at: usize = i;
+        i = i + 1;
+        var c:    Object;
+        val read: err[Error] = store.read_kind(?s, ?reads[at].commit, object.COMMIT, ?c);
+        if (sel read.err) { ret read; }
+        var root:   Id;
+        val parsed: err[Error] = tree.commit_tree(c, s.format, ?root);
+        if (sel parsed.err) { ret parsed; }
+        var blob:     Id;
+        var found:    bool       = false;
+        val found_at: err[Error] = tree.file_at(?s, ?root, view(reads[at].path, str_len(reads[at].path)), ?blob, ?found);
+        if (sel found_at.err) { ret found_at; }
+        if (!found)           { cnt; }
+        val pushed: res[usize, A.Error] = vector.push[Id](blobs, blob);
+        if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+        reads[at].found = true;
+    }
+    ret err[Error].ok{};
+}
+
+# releases the bytes files read into `reads`
+pub fun files_dnit(a: *A.Allocator, reads: *FileRead, count: usize) {
+    var i: usize = 0;
+    for (i < count) {
+        if (reads[i].data != nil) {
+            var size: usize = reads[i].len;
+            if (size == 0) { size = 1; }
+            A.deallocate[u8](a, reads[i].data, size);
+        }
+        reads[i].data = nil;
+        reads[i].len  = 0;
+        i             = i + 1;
+    }
 }
 
 # writes the tree of the commit `commit` into `dir`, made when it does not
@@ -186,10 +316,14 @@ fun reads_fixture(name: str, repo: str) i32 {
     if (sel opened.err) { ret 2; }
     var r: Remote = opened.ok;
     fin { close(?r); }
-    var listed: res[Vector[transport.Tag], Error] = tags(?r, ?a);
+    var listed: res[Vector[Ref], Error] = tags(?r, ?a);
     if (sel listed.err) { ret 3; }
-    fin { transport.tags_dnit(?a, ?listed.ok); }
-    if (!fixture.same_tags(?a, ?fx, ?listed.ok)) { ret 4; }
+    fin { transport.refs_dnit(?a, ?listed.ok); }
+    if (!fixture.same_refs(?a, ?fx, "tags", ?listed.ok)) { ret 4; }
+    var heads: res[Vector[Ref], Error] = refs(?r, ?a, "refs/heads/");
+    if (sel heads.err) { ret 12; }
+    fin { transport.refs_dnit(?a, ?heads.ok); }
+    if (!fixture.same_refs(?a, ?fx, "heads", ?heads.ok)) { ret 13; }
     var head: Id;
     if (!fixture.read_id(?a, ?fx, "head", ?head)) { ret 5; }
     var out:   [2048]u8;
@@ -200,10 +334,34 @@ fun reads_fixture(name: str, repo: str) i32 {
     if (!fixture.read_id(?a, ?fx, "v1", ?v1)) { ret 8; }
     val older: err[Error] = fetch(?r, ?v1, fixture.path(?fx, "v1-out", ?out[0]));
     if (sel older.err) { ret 9; }
+    val read: i32 = reads_files(?a, ?fx, ?r, head, v1);
+    if (read != 0) { ret 20 + read; }
     # the tree is written once: a second fetch into a full directory is refused
     val again: err[Error] = fetch(?r, ?head, fixture.path(?fx, "out", ?out[0]));
     if (!sel again.err)             { ret 10; }
     if (!sel again.err.destination) { ret 11; }
+    ret 0;
+}
+
+# reads files at two commits in one call: present, nested, absent, a
+# directory and a symlink, which are no regular file
+#[testing]
+fun reads_files(a: *A.Allocator, fx: *fixture.Fixture, r: *Remote, head: Id, v1: Id) i32 {
+    var reads: [6]FileRead = [6]FileRead{
+        FileRead{commit: head, path: "big.txt"},
+        FileRead{commit: v1, path: "big.txt"},
+        FileRead{commit: head, path: "src/deep/er/copy.txt"},
+        FileRead{commit: head, path: "no/such/file"},
+        FileRead{commit: head, path: "src/deep"},
+        FileRead{commit: head, path: "link"},
+    };
+    val got: err[Error] = files(r, a, ?reads[0], 6);
+    if (sel got.err) { ret 1; }
+    fin { files_dnit(a, ?reads[0], 6); }
+    if (!reads[0].found || !fixture.same_bytes(a, fx, "repo/big.txt", reads[0].data, reads[0].len))              { ret 2; }
+    if (!reads[1].found || !fixture.same_bytes(a, fx, "v1-big.txt", reads[1].data, reads[1].len))                { ret 3; }
+    if (!reads[2].found || !fixture.same_bytes(a, fx, "repo/src/deep/er/copy.txt", reads[2].data, reads[2].len)) { ret 4; }
+    if (reads[3].found || reads[4].found || reads[5].found)                                                      { ret 5; }
     ret 0;
 }
 
@@ -292,14 +450,14 @@ test remote__mach_template_over_https {
     }
     var r: Remote = opened.ok;
     fin { close(?r); }
-    var listed: res[Vector[Tag], Error] = tags(?r, ?a);
+    var listed: res[Vector[Ref], Error] = tags(?r, ?a);
     if (sel listed.err) { ret 2; }
-    fin { transport.tags_dnit(?a, ?listed.ok); }
-    val count: usize = vector.length[Tag](?listed.ok);
+    fin { transport.refs_dnit(?a, ?listed.ok); }
+    val count: usize = vector.length[Ref](?listed.ok);
     if (count == 0) { ret 3; }
-    val newest: opt[*Tag] = vector.get[Tag](?listed.ok, count - 1);
+    val newest: opt[*Ref] = vector.get[Ref](?listed.ok, count - 1);
     if (sel newest.none) { ret 4; }
-    val tag: *Tag = newest.some;
+    val tag: *Ref = newest.some;
     var fx:  fixture.Fixture;
     if (!fixture.empty(?a, "https_template", ?fx)) { ret 5; }
     var out:   [2048]u8;
@@ -317,6 +475,29 @@ test remote__mach_template_over_https {
     cmd[mem.len] = 0;
     if (!fixture.run(?cmd[0]))        { ret 7; }
     if (!fixture.matches(?fx, "out")) { ret 8; }
+    var heads: res[Vector[Ref], Error] = refs(?r, ?a, "refs/heads/");
+    if (sel heads.err) { ret 12; }
+    fin { transport.refs_dnit(?a, ?heads.ok); }
+    var main_found: bool  = false;
+    var h:          usize = 0;
+    for (h < vector.length[Ref](?heads.ok)) {
+        val head: opt[*Ref] = vector.get[Ref](?heads.ok, h);
+        if (sel head.some) {
+            if (str_len(head.some.name) == 4 && memory.equal[u8](head.some.name, "main", 4)) { main_found = true; }
+        }
+        h = h + 1;
+    }
+    if (!main_found) { ret 13; }
+    # the manifest read alone matches the one the clone wrote
+    var manifest: FileRead   = FileRead{commit: tag.id, path: "mach.toml"};
+    val got:      err[Error] = files(?r, ?a, ?manifest, 1);
+    if (sel got.err) {
+        var line: [512]u8;
+        print.eprintln(error.describe(got.err, ?line[0], 512));
+        ret 14;
+    }
+    fin { files_dnit(?a, ?manifest, 1); }
+    if (!manifest.found || !fixture.same_bytes(?a, ?fx, "clone/mach.toml", manifest.data, manifest.len)) { ret 15; }
     # an id the server does not have is refused in the server's own words
     var absent: Id;
     if (!parse_id(?r, "0123456789abcdef0123456789abcdef01234567", ?absent)) { ret 9; }

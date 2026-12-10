@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `remote.refs(r, a, prefix)` lists the refs under any prefix, such as `refs/heads/`, each with the object it peels to. `remote.tags` is `refs` under `refs/tags/` (#4).
+- `remote.files(r, a, reads, count)` reads named files at commits in two fetches whatever the count: the commits and their trees without blobs (`filter blob:none` over https when the server offers it), then the blobs the paths name. `file://` reads them in place. A path that names no regular file is reported as not found (#4).
+- `repository.init(a, dir, branch)` writes an empty repository whose HEAD names an unborn `branch`, and refuses a directory that already holds a `.git` (#4).
+
+### Changed
+
+- **Breaking:** `transport.Tag` is `transport.Ref`, and `tags_dnit` is `refs_dnit`. The transport contract's `tags` is `refs`, which takes the prefix, and it gains `trees` and `objects` (#4).
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

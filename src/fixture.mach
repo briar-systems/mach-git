@@ -4,7 +4,7 @@
 
 use git.id;
 use git.id.Id;
-use git.transport.Tag;
+use git.transport.Ref;
 use A: std.allocator;
 use std.collections.vector;
 use std.collections.vector.Vector;
@@ -104,10 +104,10 @@ pub fun read_id(a: *A.Allocator, f: *Fixture, name: str, out: *Id) bool {
     ret id.parse(vector.items[u8](?text.ok).data, 40, 20, out);
 }
 
-# whether a tag list is the one in the fixture's `tags` file
-pub fun same_tags(a: *A.Allocator, f: *Fixture, tags: *Vector[Tag]) bool {
+# whether a ref list is the one in the fixture's file `listed`, `tags` or `heads`
+pub fun same_refs(a: *A.Allocator, f: *Fixture, listed: str, tags: *Vector[Ref]) bool {
     var buf:  [2048]u8;
-    val p:    str                         = path(f, "tags", ?buf[0]);
+    val p:    str                         = path(f, listed, ?buf[0]);
     var text: res[Vector[u8], fs.FsError] = fs.read_bytes(a, p);
     if (sel text.err) { ret false; }
     fin { vector.dnit[u8](?text.ok); }
@@ -115,8 +115,8 @@ pub fun same_tags(a: *A.Allocator, f: *Fixture, tags: *Vector[Tag]) bool {
     var w:   writer.Writer = writer.memory_growing(?mem, a);
     fin { writer.memory_dnit(?mem); }
     var i: usize = 0;
-    for (i < vector.length[Tag](tags)) {
-        val t: opt[*Tag] = vector.get[Tag](tags, i);
+    for (i < vector.length[Ref](tags)) {
+        val t: opt[*Ref] = vector.get[Ref](tags, i);
         if (sel t.some) {
             var hex: [id.HEX_CAPACITY]u8;
             id.hex(?t.some.id, ?hex[0]);
@@ -126,4 +126,15 @@ pub fun same_tags(a: *A.Allocator, f: *Fixture, tags: *Vector[Tag]) bool {
     }
     val n: usize = vector.length[u8](?text.ok);
     ret mem.len == n && memory.equal[u8](mem.buf, vector.items[u8](?text.ok).data, n);
+}
+
+# whether `len` bytes at `data` are the fixture file `name`
+pub fun same_bytes(a: *A.Allocator, f: *Fixture, name: str, data: *u8, len: usize) bool {
+    var buf:  [2048]u8;
+    val p:    str                         = path(f, name, ?buf[0]);
+    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(a, p);
+    if (sel text.err) { ret false; }
+    fin { vector.dnit[u8](?text.ok); }
+    if (vector.length[u8](?text.ok) != len) { ret false; }
+    ret len == 0 || memory.equal[u8](vector.items[u8](?text.ok).data, data, len);
 }

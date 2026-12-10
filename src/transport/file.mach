@@ -1,9 +1,9 @@
 # file:// urls: a repository on this machine, read in place
 #
-# tags come from loose refs under refs/tags and from packed-refs, a loose ref
-# winning over a packed one of the same name, and each is peeled through the
-# repository's objects unless packed-refs already records its peel. a fetch is
-# a store over the repository itself, so nothing is copied.
+# refs come from loose refs and from packed-refs, a loose ref winning over a
+# packed one of the same name, and each is peeled through the repository's
+# objects unless packed-refs already records its peel. every fetch is a store
+# over the repository itself, so nothing is copied.
 
 use git.error;
 use git.error.Error;
@@ -19,7 +19,7 @@ use git.store.Store;
 use git.store.local;
 use git.transport;
 use git.transport.Options;
-use git.transport.Tag;
+use git.transport.Ref;
 use git.transport.Transport;
 use A: std.allocator;
 use std.collections.map;
@@ -130,6 +130,16 @@ fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
     ret local.open(file.a, ?file.repo, out);
 }
 
+fun trees(state: ptr, commits: *Id, count: usize, out: *Store) err[Error] {
+    val file: *File = state::*File;
+    ret local.open(file.a, ?file.repo, out);
+}
+
+fun objects(state: ptr, wanted: *Id, count: usize, out: *Store) err[Error] {
+    val file: *File = state::*File;
+    ret local.open(file.a, ?file.repo, out);
+}
+
 # a ref as found, before peeling
 rec Found {
     name:   str;
@@ -137,14 +147,37 @@ rec Found {
     peeled: bool;
 }
 
+# ---
+# prefix: what every listed ref's full name starts with
 rec Refs {
-    a:     *A.Allocator;
-    f:     *Format;
-    found: Vector[Found];
-    index: Map[str, usize];
+    a:      *A.Allocator;
+    f:      *Format;
+    prefix: View;
+    found:  Vector[Found];
+    index:  Map[str, usize];
 }
 
-# records `name` (the part after refs/tags/), replacing an earlier one
+# whether `name` starts with `prefix`
+fun starts(name: View, prefix: View) bool {
+    if (name.len < prefix.len) { ret false; }
+    var i: usize = 0;
+    for (i < prefix.len) {
+        if (name.data[i] != prefix.data[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# records the ref whose full name is `full` when the prefix admits it, by the
+# part after the prefix, replacing an earlier one
+fun admit(r: *Refs, full: View, value: Id, peeled: bool, kept: *bool) err[Error] {
+    @kept = false;
+    if (!starts(full, r.prefix) || full.len == r.prefix.len) { ret err[Error].ok{}; }
+    @kept = true;
+    ret record(r, view(?full.data[r.prefix.len], full.len - r.prefix.len), value, peeled);
+}
+
+# records `name` (the part after the prefix), replacing an earlier one
 fun record(r: *Refs, name: View, value: Id, peeled: bool) err[Error] {
     val copied: res[str, StrError] = str_copy_slice(r.a, name.data::str, 0, name.len);
     if (sel copied.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
@@ -211,21 +244,15 @@ fun packed(r: *Refs, repo: *Repository) err[Error] {
         }
         val name: View = view(?line.data[hex + 1], line.len - hex - 1);
         last = view(nil, 0);
-        var tag_name: View;
-        val prefix:   [10]u8 = "refs/tags/";
-        if (name.len <= 10) { cnt; }
-        var i: usize = 0;
-        for (i < 10 && name.data[i] == prefix[i]) { i = i + 1; }
-        if (i != 10) { cnt; }
-        tag_name = view(?name.data[10], name.len - 10);
-        val kept: err[Error] = record(r, tag_name, value, false);
-        if (sel kept.err) { ret kept; }
-        last = tag_name;
+        var kept:     bool       = false;
+        val admitted: err[Error] = admit(r, name, value, false, ?kept);
+        if (sel admitted.err) { ret admitted; }
+        if (kept)             { last = view(?name.data[r.prefix.len], name.len - r.prefix.len); }
     }
     ret err[Error].ok{};
 }
 
-# reads the loose refs under `dir`, whose names start `prefix` under refs/tags
+# reads the loose refs under `dir`, whose full names start `prefix`
 fun loose(r: *Refs, dir: str, prefix: str) err[Error] {
     var listing: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(r.a, dir);
     if (sel listing.err) {
@@ -247,9 +274,12 @@ fun loose(r: *Refs, dir: str, prefix: str) err[Error] {
         val name: res[str, StrError] = str_join(r.a, prefix, leaf);
         if (sel name.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
         fin { str_free(r.a, name.ok); }
+        val named:  View                      = view(name.ok, str_len(name.ok));
         val is_dir: res[bool, io_error.Error] = fs.is_dir(full.ok);
         if (sel is_dir.ok) {
             if (is_dir.ok) {
+                # a directory is walked only when refs the prefix admits can be in it
+                if (!starts(named, r.prefix) && !starts(r.prefix, named)) { cnt; }
                 val sub_prefix: res[str, StrError] = str_join(r.a, name.ok, "/");
                 if (sel sub_prefix.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
                 fin { str_free(r.a, sub_prefix.ok); }
@@ -264,10 +294,14 @@ fun loose(r: *Refs, dir: str, prefix: str) err[Error] {
         val data: *u8   = vector.items[u8](?text.ok).data;
         var len:  usize = vector.length[u8](?text.ok);
         for (len > 0 && (data[len - 1] == '\n' || data[len - 1] == '\r')) { len = len - 1; }
+        if (!starts(named, r.prefix)) { cnt; }
+        # a symbolic ref names another ref, which is listed by its own name
+        if (len >= 5 && data[0] == 'r' && data[1] == 'e' && data[2] == 'f' && data[3] == ':') { cnt; }
         var value: Id;
-        if (!id.parse(data, len, r.f.size, ?value)) { ret malformed("a loose tag ref that is not an object id"); }
-        val kept: err[Error] = record(r, view(name.ok, str_len(name.ok)), value, false);
-        if (sel kept.err) { ret kept; }
+        if (!id.parse(data, len, r.f.size, ?value)) { ret malformed("a loose ref that is not an object id"); }
+        var kept:     bool       = false;
+        val admitted: err[Error] = admit(r, named, value, false, ?kept);
+        if (sel admitted.err) { ret admitted; }
     }
     ret err[Error].ok{};
 }
@@ -291,9 +325,9 @@ fun peel(s: *Store, value: Id, out: *Id) err[Error] {
     ret malformed("tags nested too deeply");
 }
 
-fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
+fun refs(state: ptr, a: *A.Allocator, prefix: View, out: *Vector[Ref]) err[Error] {
     val file: *File = state::*File;
-    var r:    Refs  = Refs{a: a, f: file.repo.format, found: vector.init[Found](a), index: map.init[str, usize](a)};
+    var r:    Refs  = Refs{a: a, f: file.repo.format, prefix: prefix, found: vector.init[Found](a), index: map.init[str, usize](a)};
     fin {
         var i: usize = 0;
         for (i < vector.length[Found](?r.found)) {
@@ -308,10 +342,17 @@ fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
     }
     val from_packed: err[Error] = packed(?r, ?file.repo);
     if (sel from_packed.err) { ret from_packed; }
-    val dir: res[str, Error] = repository.join(?file.repo, "refs/tags");
+    # loose refs live under refs/, walked from the directory the prefix names
+    var base: usize = prefix.len;
+    for (base > 0 && prefix.data[base - 1] != '/') { base = base - 1; }
+    if (base == 0) { ret err[Error].err{Error.url{error.message("a ref prefix names a directory of refs, such as refs/tags/")}}; }
+    val copied: res[str, StrError] = str_copy_slice(a, prefix.data::str, 0, base);
+    if (sel copied.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    fin { str_free(a, copied.ok); }
+    val dir: res[str, Error] = repository.join(?file.repo, copied.ok);
     if (sel dir.err) { ret err[Error].err{dir.err}; }
     fin { str_free(file.repo.a, dir.ok); }
-    val from_loose: err[Error] = loose(?r, dir.ok, "");
+    val from_loose: err[Error] = loose(?r, dir.ok, copied.ok);
     if (sel from_loose.err) { ret from_loose; }
     var s:      Store;
     val opened: err[Error] = local.open(a, ?file.repo, ?s);
@@ -328,13 +369,13 @@ fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
             val peeled: err[Error] = peel(?s, found.id, ?named);
             if (sel peeled.err) { ret peeled; }
         }
-        val pushed: res[usize, A.Error] = vector.push[Tag](out, Tag{name: found.name, id: named});
+        val pushed: res[usize, A.Error] = vector.push[Ref](out, Ref{name: found.name, id: named});
         if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
         # the list owns the name now
         found.name = nil;
     }
-    transport.sort_tags(out);
+    transport.sort_refs(out);
     ret err[Error].ok{};
 }
 
-pub val TRANSPORT: Transport = Transport{name: "file", open: open, tags: tags, fetch: fetch, close: close};
+pub val TRANSPORT: Transport = Transport{name: "file", open: open, refs: refs, fetch: fetch, trees: trees, objects: objects, close: close};

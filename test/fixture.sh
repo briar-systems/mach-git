@@ -7,6 +7,8 @@
 #   ref.pack       the same with REF deltas
 #   head, v1, v2   the commit ids of HEAD, tag v1 and tag v2
 #   tags           `<name> <commit>` per tag, sorted, as tags() reports them
+#   heads          `<name> <commit>` per branch, sorted, as refs() reports them
+#   v1-big.txt     big.txt as tag v1 holds it
 #   expect         the listing compare.sh writes for HEAD's tree
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -50,18 +52,22 @@ git tag light
 git tag -a v2 -m second
 git -c advice.nestedTag=false tag -a nested -m "a tag of a tag" v2
 git tag -a deep/name -m "a tag under a directory"
+git branch side v1
+git branch topic/nested HEAD~2
 cd ..
 git -C repo rev-parse HEAD > head
 git -C repo rev-parse 'v1^{commit}' > v1
 git -C repo rev-parse 'v2^{commit}' > v2
 git -C repo for-each-ref --format='%(refname:strip=2) %(*objectname)%(objectname)' refs/tags \
     | awk '{ print $1, substr($2, 1, 40) }' | LC_ALL=C sort > tags
+git -C repo for-each-ref --format='%(refname:strip=2) %(objectname)' refs/heads | LC_ALL=C sort > heads
+git -C repo show 'v1:big.txt' > v1-big.txt
 git clone -q --bare --no-local repo packed.git
 git -C packed.git gc -q
 git -C packed.git pack-refs --all
 git clone -q --bare --no-local repo refdelta.git
 git -C refdelta.git -c repack.useDeltaBaseOffset=false repack -adfq
-git -C refdelta.git for-each-ref --format='%(refname) %(objectname)' refs/tags > refdelta.refs
+git -C refdelta.git for-each-ref --format='%(refname) %(objectname)' refs/tags refs/heads > refdelta.refs
 rm -f refdelta.git/packed-refs
 while read -r name id; do
     mkdir -p "refdelta.git/$(dirname "$name")"
