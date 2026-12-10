@@ -69,3 +69,11 @@ version = "^0.1.1"
 [dep.fetch]
 git = "https://github.com/briar-systems/mach-fetch"
 version = "^0.1.0"
+
+[dep.pki]
+git = "https://github.com/briar-systems/mach-pki"
+version = "^0.5.0"
+
+[dep.tls]
+git = "https://github.com/briar-systems/mach-tls"
+version = "^0.18.0"

@@ -17,6 +17,7 @@ use std.process.exec;
 use system_os: std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
+use std.types.bool.true;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
@@ -29,7 +30,8 @@ pub rec Fixture {
     dir: [1024]u8;
 }
 
-fun shell(command: str) bool {
+# runs `command` through the shell, true when it exits 0
+pub fun run(command: str) bool {
     val ran: res[exec.ExitStatus, exec.Error] = exec.run_shell(command, nil, system_os.Environment.inherit{});
     if (sel ran.err) { ret false; }
     ret exec.exited(ran.ok) && exec.code(ran.ok) == 0;
@@ -37,11 +39,20 @@ fun shell(command: str) bool {
 
 # whether a git cli is on the path, without which no fixture is built
 pub fun have_git() bool {
-    ret shell("git --version > /dev/null 2>&1");
+    ret run("git --version > /dev/null 2>&1");
 }
 
 # builds the fixture `name`
 pub fun build(a: *A.Allocator, name: str, out: *Fixture) bool {
+    ret make(a, name, true, out);
+}
+
+# an empty directory for the test `name`, with no repositories in it
+pub fun empty(a: *A.Allocator, name: str, out: *Fixture) bool {
+    ret make(a, name, false, out);
+}
+
+fun make(a: *A.Allocator, name: str, repos: bool, out: *Fixture) bool {
     val cwd: res[OwnedString, env.EnvError] = env.current_dir(a);
     if (sel cwd.err) { ret false; }
     var here: OwnedString = cwd.ok;
@@ -53,11 +64,13 @@ pub fun build(a: *A.Allocator, name: str, out: *Fixture) bool {
     out.dir[mem.len] = 0;
     var cmd:  [2048]u8;
     var cmem: writer.Memory;
-    var cw:   writer.Writer                  = writer.memory(?cmem, ?cmd[0], 2048);
-    val made: res[usize, format.FormatError] = format.format(?cw, "sh test/fixture.sh '{}' > /dev/null 2>&1", ?out.dir[0]);
+    var cw:   writer.Writer = writer.memory(?cmem, ?cmd[0], 2048);
+    var made: res[usize, format.FormatError];
+    if (repos)        { made = format.format(?cw, "sh test/fixture.sh '{}' > /dev/null 2>&1", ?out.dir[0]); }
+    or                { made = format.format(?cw, "rm -rf '{}' && mkdir -p '{}'", ?out.dir[0], ?out.dir[0]); }
     if (sel made.err) { ret false; }
     cmd[cmem.len] = 0;
-    ret shell(?cmd[0]);
+    ret run(?cmd[0]);
 }
 
 # `<fixture>/<rest>` into `out`, which holds 2048 bytes
@@ -77,7 +90,7 @@ pub fun matches(f: *Fixture, dir: str) bool {
     format.format(?w, "sh test/compare.sh '{}/{}' > '{}/{}.list' && cmp -s '{}/expect' '{}/{}.list'",
         ?f.dir[0], dir, ?f.dir[0], dir, ?f.dir[0], ?f.dir[0], dir);
     cmd[mem.len] = 0;
-    ret shell(?cmd[0]);
+    ret run(?cmd[0]);
 }
 
 # the id in the fixture file `name`, a line of hex

@@ -240,3 +240,80 @@ test remote__refuses_what_it_cannot_reach {
     if (!refused_as("file:///no/such/repository/here", false))            { ret 7; }
     ret 0;
 }
+
+#[testing]
+use fetch.client;
+#[testing]
+use std.print;
+#[testing]
+use std.types.option.opt;
+#[testing]
+use tls.cert.bundle;
+
+#[testing]
+val BUNDLES: [3]str = [3]str{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"};
+
+#[testing]
+val TEMPLATE: str = "https://github.com/briar-systems/mach-template";
+
+# a network test: lists mach-template's tags over https, writes the newest
+# by name, and compares the tree with what `git clone --depth 1` writes. it
+# skips when the host cannot be reached or has no system anchors.
+test remote__mach_template_over_https {
+    var a: A.Allocator;
+    page.make(?a);
+    if (!fixture.have_git()) { ret 77; }
+    var anchors: bundle.Loaded;
+    var loaded:  bool  = false;
+    var b:       usize = 0;
+    for (b < 3 && !loaded) {
+        loaded = bundle.load(?a, BUNDLES[b], ?anchors) == bundle.OK;
+        b      = b + 1;
+    }
+    if (!loaded) {
+        print.eprintln("skipped: no system trust anchors");
+        ret 77;
+    }
+    fin { bundle.release(?a, ?anchors); }
+    var opened: res[Remote, Error] = open(?a, TEMPLATE, transport.options(?anchors.bundle.store));
+    if (sel opened.err) {
+        if (sel opened.err.network) {
+            val cause: u8 = opened.err.network;
+            if (cause == client.CAUSE_ADDRESS || cause == client.CAUSE_CONNECT) {
+                print.eprintln("skipped: github.com is not reachable");
+                ret 77;
+            }
+        }
+        var line: [512]u8;
+        print.eprintln(error.describe(opened.err, ?line[0], 512));
+        ret 1;
+    }
+    var r: Remote = opened.ok;
+    fin { close(?r); }
+    var listed: res[Vector[Tag], Error] = tags(?r, ?a);
+    if (sel listed.err) { ret 2; }
+    fin { transport.tags_dnit(?a, ?listed.ok); }
+    val count: usize = vector.length[Tag](?listed.ok);
+    if (count == 0) { ret 3; }
+    val newest: opt[*Tag] = vector.get[Tag](?listed.ok, count - 1);
+    if (sel newest.none) { ret 4; }
+    val tag: *Tag = newest.some;
+    var fx:  fixture.Fixture;
+    if (!fixture.empty(?a, "https_template", ?fx)) { ret 5; }
+    var out:   [2048]u8;
+    val wrote: err[Error] = fetch(?r, ?tag.id, fixture.path(?fx, "out", ?out[0]));
+    if (sel wrote.err) {
+        var line: [512]u8;
+        print.eprintln(error.describe(wrote.err, ?line[0], 512));
+        ret 6;
+    }
+    var cmd: [4096]u8;
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
+    format.format(?w, "git clone -q --depth 1 --branch '{}' {} '{}/clone' && sh test/compare.sh '{}/clone' > '{}/expect'",
+        tag.name, TEMPLATE, ?fx.dir[0], ?fx.dir[0], ?fx.dir[0]);
+    cmd[mem.len] = 0;
+    if (!fixture.run(?cmd[0]))        { ret 7; }
+    if (!fixture.matches(?fx, "out")) { ret 8; }
+    ret 0;
+}
