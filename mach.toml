@@ -1,6 +1,6 @@
 [project]
 id = "git"
-version = "0.2.1"
+version = "0.2.2"
 mach = "^7"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -68,7 +68,7 @@ version = "^0.1.2"
 
 [dep.fetch]
 git = "https://github.com/briar-systems/mach-fetch"
-version = "^0.1.0"
+version = "^0.1.1"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
@@ -76,4 +76,4 @@ version = "^0.5.0"
 
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
-version = "^0.18.0"
+version = "^0.19.0"
