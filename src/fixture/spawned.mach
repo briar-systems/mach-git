@@ -1,0 +1,34 @@
+# the fixture's shell where the host can start a process
+
+use A: std.allocator;
+use std.memory;
+use std.process.env;
+use std.process.exec;
+use system_os: std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.OwnedString;
+use std.types.string.owned_dnit;
+use std.types.string.str;
+
+# runs `command` through the shell, true when it exits 0
+pub fun run(command: str) bool {
+    val ran: res[exec.ExitStatus, exec.Error] = exec.run_shell(command, nil, system_os.Environment.inherit{});
+    if (sel ran.err) { ret false; }
+    ret exec.exited(ran.ok) && exec.code(ran.ok) == 0;
+}
+
+# the working directory, nul-terminated, into `out` of `capacity` bytes
+pub fun current_dir(a: *A.Allocator, out: *u8, capacity: usize) bool {
+    val cwd: res[OwnedString, env.EnvError] = env.current_dir(a);
+    if (sel cwd.err) { ret false; }
+    var here: OwnedString = cwd.ok;
+    fin { owned_dnit(?here); }
+    if (here.len >= capacity) { ret false; }
+    memory.copy[u8](out, here.data::*u8, here.len);
+    out[here.len] = 0;
+    ret true;
+}
