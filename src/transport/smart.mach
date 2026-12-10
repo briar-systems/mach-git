@@ -1,0 +1,394 @@
+# smart http, protocol v2, over mach-fetch: `ls-refs` for tags and a depth 1
+# `fetch` of one wanted commit
+#
+# opening asks `info/refs` for the server's capabilities, so a server that
+# does not speak v2 is refused before anything else is sent, and its object
+# format is known. every command is then a POST to `git-upload-pack`. a
+# fetched pack is read where the response left it: its sideband framing is
+# removed in place, and the wire store reads the bytes there until it closes.
+
+use fetch.client;
+use git.error;
+use git.error.Error;
+use git.format;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use git.pkt;
+use git.store.Store;
+use git.store.wire;
+use git.transport;
+use git.transport.Options;
+use git.transport.Tag;
+use git.transport.Transport;
+use http.core.field;
+use http.core.method;
+use A: std.allocator;
+use std.allocator.page;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.memory;
+use std.text.string.str_free;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.StrError;
+use std.types.string.str;
+use std.types.string.str_copy_slice;
+use std.types.string.str_join;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view;
+
+val REQUEST_BYTES: usize = 65536;
+val FIELD_COUNT:   usize = 64;
+val AGENT:         str   = "git/mach-git";
+
+rec Smart {
+    a:        *A.Allocator;
+    pages:    A.Allocator;
+    options:  Options;
+    loop:     client.Loop;
+    exchange: client.Exchange;
+    request:  *u8;
+    response: *u8;
+    items:    [FIELD_COUNT]field.Field;
+    headers:  [4]field.Field;
+    # the urls every request goes to, nul-terminated
+    refs_url:   str;
+    upload_url: str;
+    format:     *Format;
+    # whether the server named its format, which every command then repeats
+    format_named:  bool;
+    shallow:       bool;
+    loop_open:     bool;
+    exchange_open: bool;
+}
+
+fun protocol(what: str) err[Error] {
+    ret err[Error].err{Error.protocol{error.message(what)}};
+}
+
+fun release(s: *Smart) {
+    if (s.exchange_open) {
+        client.finish(?s.exchange);
+        client.destroy_exchange(?s.exchange);
+    }
+    if (s.loop_open) {
+        var tries: usize = 0;
+        for (client.close_loop(?s.loop) == client.PENDING && tries < 1000) { tries = tries + 1; }
+    }
+    if (s.response != nil)   { A.deallocate[u8](?s.pages, s.response, s.options.max_response_bytes); }
+    if (s.request != nil)    { A.deallocate[u8](?s.pages, s.request, REQUEST_BYTES); }
+    if (s.refs_url != nil)   { str_free(s.a, s.refs_url); }
+    if (s.upload_url != nil) { str_free(s.a, s.upload_url); }
+    A.deallocate[Smart](s.a, s, 1);
+}
+
+fun close(state: ptr) {
+    release(state::*Smart);
+}
+
+fun header(name: str, value: str) field.Field {
+    ret field.Field{name: view(name, str_len(name)), value: view(value, str_len(value)), sensitive: false};
+}
+
+# runs one request and returns the response body, which stays in the
+# response buffer until the next request
+fun exchange(s: *Smart, kind: method.Kind, url: str, body: View, out: *View) err[Error] {
+    var r: client.Request = client.request(kind, view(url, str_len(url)));
+    s.headers[0] = header("git-protocol", "version=2");
+    s.headers[1] = header("user-agent", AGENT);
+    var count: usize = 2;
+    if (kind == method.POST) {
+        s.headers[2] = header("content-type", "application/x-git-upload-pack-request");
+        s.headers[3] = header("accept", "application/x-git-upload-pack-result");
+        count        = 4;
+    }
+    r.headers            = ?s.headers[0];
+    r.header_count       = count;
+    r.body               = body;
+    r.timeout_ns         = s.options.timeout_ns;
+    r.max_response_bytes = s.options.max_response_bytes;
+    r.replay_safe        = true;
+    val status: client.Status = client.fetch(?s.loop, ?s.exchange, r);
+    if (status != client.OK) { ret err[Error].err{Error.network{client.cause(?s.exchange)}}; }
+    val answer: client.Response = client.response(?s.exchange);
+    if (answer.status != 200) { ret err[Error].err{Error.status{answer.status}}; }
+    @out = answer.body;
+    ret err[Error].ok{};
+}
+
+# reads the capability advertisement of `info/refs`
+fun capabilities(s: *Smart, body: View) err[Error] {
+    var r:      pkt.Reader = pkt.reader(body.data, body.len);
+    var line:   pkt.Line;
+    var failed: err[Error];
+    if (!pkt.next(?r, ?line, ?failed)) {
+        if (sel failed.err) { ret failed; }
+        ret protocol("empty capability advertisement");
+    }
+    var rest: View;
+    # a smart server opens with the service line and a flush
+    if (line.kind == pkt.DATA && pkt.after(line.data, "# service=", ?rest)) {
+        if (!pkt.next(?r, ?line, ?failed) || line.kind != pkt.FLUSH) {
+            if (sel failed.err) { ret failed; }
+            ret protocol("service line without its flush");
+        }
+        if (!pkt.next(?r, ?line, ?failed)) {
+            if (sel failed.err) { ret failed; }
+            ret protocol("empty capability advertisement");
+        }
+    }
+    if (line.kind != pkt.DATA || !pkt.is(pkt.text(line.data), "version 2")) {
+        ret protocol("the server does not speak git protocol version 2");
+    }
+    var ls_refs: bool = false;
+    var fetches: bool = false;
+    for (pkt.next(?r, ?line, ?failed)) {
+        if (line.kind != pkt.DATA) { brk; }
+        val cap: View = pkt.text(line.data);
+        if (pkt.is(cap, "ls-refs") || pkt.after(cap, "ls-refs=", ?rest)) { ls_refs = true; }
+        or (pkt.is(cap, "fetch"))                                        { fetches = true; }
+        or (pkt.after(cap, "fetch=", ?rest)) {
+            fetches = true;
+            # the features are words separated by spaces
+            var at: usize = 0;
+            for (at < rest.len) {
+                var end: usize = at;
+                for (end < rest.len && rest.data[end] != ' ') { end = end + 1; }
+                if (pkt.is(view(?rest.data[at], end - at), "shallow")) { s.shallow = true; }
+                at = end + 1;
+            }
+        }
+        or (pkt.after(cap, "object-format=", ?rest)) {
+            val f: *Format = format.named(rest);
+            if (f == nil) { ret err[Error].err{Error.format{error.message_with("", rest)}}; }
+            s.format       = f;
+            s.format_named = true;
+        }
+    }
+    if (sel failed.err)       { ret failed; }
+    if (!ls_refs || !fetches) { ret protocol("the server offers no ls-refs or fetch command"); }
+    ret err[Error].ok{};
+}
+
+# the url without a trailing slash, then `suffix`
+fun url_with(a: *A.Allocator, url: View, suffix: str, out: *str) err[Error] {
+    var n: usize = url.len;
+    for (n > 0 && url.data[n - 1] == '/') { n = n - 1; }
+    val base: res[str, StrError] = str_copy_slice(a, url.data::str, 0, n);
+    if (sel base.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    fin { str_free(a, base.ok); }
+    val joined: res[str, StrError] = str_join(a, base.ok, suffix);
+    if (sel joined.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    @out = joined.ok;
+    ret err[Error].ok{};
+}
+
+fun open(a: *A.Allocator, url: View, options: *Options, state: *ptr, f: **Format) err[Error] {
+    val made: res[*Smart, A.Error] = A.allocate[Smart](a, 1);
+    if (sel made.err) { ret err[Error].err{Error.alloc{made.err}}; }
+    val s: *Smart = made.ok;
+    memory.raw_zero(s::ptr, $size_of(Smart));
+    s.a       = a;
+    s.options = @options;
+    s.format  = ?format.SHA1;
+    page.make(?s.pages);
+    val opened: err[Error] = start(s, url);
+    if (sel opened.err) {
+        release(s);
+        ret opened;
+    }
+    @state = s::ptr;
+    @f     = s.format;
+    ret err[Error].ok{};
+}
+
+fun start(s: *Smart, url: View) err[Error] {
+    if (s.options.max_response_bytes == 0) { ret err[Error].err{Error.url{error.message("max_response_bytes is zero")}}; }
+    val refs: err[Error] = url_with(s.a, url, "/info/refs?service=git-upload-pack", ?s.refs_url);
+    if (sel refs.err) { ret refs; }
+    val upload: err[Error] = url_with(s.a, url, "/git-upload-pack", ?s.upload_url);
+    if (sel upload.err) { ret upload; }
+    val request: res[*u8, A.Error] = A.allocate[u8](?s.pages, REQUEST_BYTES);
+    if (sel request.err) { ret err[Error].err{Error.alloc{request.err}}; }
+    s.request = request.ok;
+    val response: res[*u8, A.Error] = A.allocate[u8](?s.pages, s.options.max_response_bytes);
+    if (sel response.err) { ret err[Error].err{Error.alloc{response.err}}; }
+    s.response = response.ok;
+    if (!client.open_loop(?s.loop, s.options.trust)) { ret err[Error].err{Error.network{client.CAUSE_CONNECT}}; }
+    s.loop_open = true;
+    if (!client.make_exchange(?s.exchange, s.request, REQUEST_BYTES, s.response, s.options.max_response_bytes,
+        ?s.items[0], FIELD_COUNT, field.limits(FIELD_COUNT, 16384, 128, 8192))) {
+        ret err[Error].err{Error.network{client.CAUSE_REQUEST}};
+    }
+    s.exchange_open = true;
+    var body:   View;
+    val talked: err[Error] = exchange(s, method.GET, s.refs_url, view(nil, 0), ?body);
+    if (sel talked.err) { ret talked; }
+    ret capabilities(s, body);
+}
+
+# the opening of every command: its name, the agent and the format, then a delimiter
+fun command(s: *Smart, name: str, out: *Vector[u8]) err[Error] {
+    val c: err[Error] = pkt.write(out, "command=", view(name, str_len(name)));
+    if (sel c.err) { ret c; }
+    val ag: err[Error] = pkt.write(out, "agent=", view(AGENT, str_len(AGENT)));
+    if (sel ag.err) { ret ag; }
+    if (s.format_named) {
+        val of: err[Error] = pkt.write(out, "object-format=", view(s.format.name, str_len(s.format.name)));
+        if (sel of.err) { ret of; }
+    }
+    ret pkt.delim(out);
+}
+
+# reads one ls-refs line: `<id> <name>` and attributes, one of them `peeled:<id>`
+fun ref_line(s: *Smart, a: *A.Allocator, line: View, out: *Vector[Tag]) err[Error] {
+    val hex:   usize = s.format.size * 2;
+    var value: Id;
+    if (line.len < hex + 2 || line.data[hex] != ' ' || !id.parse(line.data, hex, s.format.size, ?value)) {
+        ret protocol("ls-refs line");
+    }
+    var at:  usize = hex + 1;
+    var end: usize = at;
+    for (end < line.len && line.data[end] != ' ') { end = end + 1; }
+    var name: View = view(?line.data[at], end - at);
+    var rest: View;
+    if (!pkt.after(name, "refs/tags/", ?rest) || rest.len == 0) { ret err[Error].ok{}; }
+    at = end + 1;
+    for (at < line.len) {
+        end = at;
+        for (end < line.len && line.data[end] != ' ') { end = end + 1; }
+        var peeled: View;
+        if (pkt.after(view(?line.data[at], end - at), "peeled:", ?peeled)) {
+            if (!id.parse(peeled.data, peeled.len, s.format.size, ?value)) { ret protocol("ls-refs peeled id"); }
+        }
+        at = end + 1;
+    }
+    val copied: res[str, StrError] = str_copy_slice(a, rest.data::str, 0, rest.len);
+    if (sel copied.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    val pushed: res[usize, A.Error] = vector.push[Tag](out, Tag{name: copied.ok, id: value});
+    if (sel pushed.err) {
+        str_free(a, copied.ok);
+        ret err[Error].err{Error.alloc{pushed.err}};
+    }
+    ret err[Error].ok{};
+}
+
+fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
+    val s:    *Smart     = state::*Smart;
+    var body: Vector[u8] = vector.init[u8](s.a);
+    fin { vector.dnit[u8](?body); }
+    val begun: err[Error] = command(s, "ls-refs", ?body);
+    if (sel begun.err) { ret begun; }
+    val peel: err[Error] = pkt.write_text(?body, "peel");
+    if (sel peel.err) { ret peel; }
+    val prefix: err[Error] = pkt.write_text(?body, "ref-prefix refs/tags/");
+    if (sel prefix.err) { ret prefix; }
+    val flushed: err[Error] = pkt.flush(?body);
+    if (sel flushed.err) { ret flushed; }
+    var answer: View;
+    val talked: err[Error] = exchange(s, method.POST, s.upload_url,
+        view(vector.items[u8](?body).data, vector.length[u8](?body)), ?answer);
+    if (sel talked.err) { ret talked; }
+    var r:      pkt.Reader = pkt.reader(answer.data, answer.len);
+    var line:   pkt.Line;
+    var failed: err[Error];
+    var ended:  bool       = false;
+    for (pkt.next(?r, ?line, ?failed)) {
+        if (line.kind == pkt.FLUSH) {
+            ended = true;
+            brk;
+        }
+        if (line.kind != pkt.DATA) { ret protocol("ls-refs reply"); }
+        val read: err[Error] = ref_line(s, a, pkt.text(line.data), out);
+        if (sel read.err) { ret read; }
+    }
+    if (sel failed.err) { ret failed; }
+    if (!ended)         { ret protocol("ls-refs reply cut short"); }
+    transport.sort_tags(out);
+    ret err[Error].ok{};
+}
+
+# removes the sideband framing from the packfile section in place, leaving
+# the pack at the start of `section`, and returns its length
+fun unband(r: *pkt.Reader, pack: *u8, out: *usize) err[Error] {
+    var put:    usize = 0;
+    var line:   pkt.Line;
+    var failed: err[Error];
+    for (pkt.next(r, ?line, ?failed)) {
+        if (line.kind == pkt.FLUSH || line.kind == pkt.END) {
+            @out = put;
+            ret err[Error].ok{};
+        }
+        if (line.kind != pkt.DATA || line.data.len == 0) { ret protocol("packfile section"); }
+        val band:    u8    = line.data.data[0];
+        val payload: *u8   = ?line.data.data[1];
+        val n:       usize = line.data.len - 1;
+        if (band == 1) {
+            # every payload sits after its own header, past where it lands
+            memory.move[u8](?pack[put], payload, n);
+            put = put + n;
+        }
+        or (band == 3) { ret err[Error].err{Error.server{error.message_with("", pkt.text(view(payload, n)))}}; }
+        or (band != 2) { ret protocol("sideband channel"); }
+    }
+    if (sel failed.err) { ret failed; }
+    ret protocol("packfile section cut short");
+}
+
+fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
+    val s:    *Smart     = state::*Smart;
+    var body: Vector[u8] = vector.init[u8](s.a);
+    fin { vector.dnit[u8](?body); }
+    val begun: err[Error] = command(s, "fetch", ?body);
+    if (sel begun.err) { ret begun; }
+    val quiet: err[Error] = pkt.write_text(?body, "no-progress");
+    if (sel quiet.err) { ret quiet; }
+    val ofs: err[Error] = pkt.write_text(?body, "ofs-delta");
+    if (sel ofs.err) { ret ofs; }
+    if (s.shallow) {
+        val deep: err[Error] = pkt.write_text(?body, "deepen 1");
+        if (sel deep.err) { ret deep; }
+    }
+    var hex: [id.HEX_CAPACITY]u8;
+    id.hex(wanted, ?hex[0]);
+    val want: err[Error] = pkt.write(?body, "want ", view(?hex[0], wanted.size::usize * 2));
+    if (sel want.err) { ret want; }
+    val done: err[Error] = pkt.write_text(?body, "done");
+    if (sel done.err) { ret done; }
+    val flushed: err[Error] = pkt.flush(?body);
+    if (sel flushed.err) { ret flushed; }
+    var answer: View;
+    val talked: err[Error] = exchange(s, method.POST, s.upload_url,
+        view(vector.items[u8](?body).data, vector.length[u8](?body)), ?answer);
+    if (sel talked.err) { ret talked; }
+    var r:      pkt.Reader = pkt.reader(answer.data, answer.len);
+    var line:   pkt.Line;
+    var failed: err[Error];
+    # sections other than the pack (acknowledgments, shallow-info, wanted-refs)
+    # end at a delimiter and carry nothing a depth 1 fetch needs
+    for (pkt.next(?r, ?line, ?failed)) {
+        if (line.kind != pkt.DATA) { ret protocol("fetch reply ended without a packfile"); }
+        if (!pkt.is(pkt.text(line.data), "packfile")) {
+            for (pkt.next(?r, ?line, ?failed)) {
+                if (line.kind == pkt.DELIM) { brk; }
+                if (line.kind != pkt.DATA)  { ret protocol("fetch reply ended without a packfile"); }
+            }
+            if (sel failed.err) { ret failed; }
+            cnt;
+        }
+        var len:     usize      = 0;
+        val unbound: err[Error] = unband(?r, answer.data, ?len);
+        if (sel unbound.err) { ret unbound; }
+        ret wire.open(s.a, s.format, answer.data, len, out);
+    }
+    if (sel failed.err) { ret failed; }
+    ret protocol("fetch reply ended without a packfile");
+}
+
+pub val TRANSPORT: Transport = Transport{name: "smart http", open: open, tags: tags, fetch: fetch, close: close};

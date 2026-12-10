@@ -1,0 +1,346 @@
+# a repository's own objects: loose files and packs with their indexes
+#
+# an object is looked up in each pack's index (version 2), then as a loose
+# file, and returned only once its content hashes to the id asked for. a pack
+# is read into memory the first time one of its objects is wanted.
+
+use I: deflate.inflate;
+use git.error;
+use git.error.Error;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use git.object;
+use git.object.Object;
+use git.pack;
+use git.repository;
+use git.repository.Repository;
+use git.store.Store;
+use git.zstream;
+use A: std.allocator;
+use std.allocator.arena;
+use std.collections.map;
+use std.collections.map.Map;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.memory;
+use std.text.string.str_free;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.StrError;
+use std.types.string.str;
+use std.types.string.str_copy_slice;
+use std.types.string.str_ends_with;
+use std.types.string.str_join;
+use std.types.string.str_len;
+use std.types.view.view;
+
+# REF_DELTA bases followed through the store at once, past any real chain
+val MAX_BASE_DEPTH: usize = 10000;
+
+# ---
+# index:  the .idx file
+# count:  objects it lists
+# path:   the .pack beside it
+# loaded: whether `pack` reads the pack file yet
+# data:   the pack file, once loaded
+# pack:   its entries, once loaded
+rec Indexed {
+    index:  Vector[u8];
+    count:  usize;
+    path:   str;
+    loaded: bool;
+    data:   Vector[u8];
+    pack:   pack.Pack;
+}
+
+rec Local {
+    backing: *A.Allocator;
+    ar:      arena.Arena;
+    a:       A.Allocator;
+    repo:    *Repository;
+    inf:     I.Inflater;
+    packs:   Vector[Indexed];
+    # objects already read and verified
+    seen:  Map[Id, Object];
+    depth: usize;
+}
+
+fun corrupt(what: str) err[Error] {
+    ret err[Error].err{Error.corrupt{error.message(what)}};
+}
+
+fun be32(p: *u8) u32 {
+    ret (p[0]::u32 << 24) | (p[1]::u32 << 16) | (p[2]::u32 << 8) | p[3]::u32;
+}
+
+fun be64(p: *u8) u64 {
+    ret (be32(p)::u64 << 32) | be32(?p[4])::u64;
+}
+
+# checks a version 2 index's shape and returns how many objects it lists
+fun check_index(f: *Format, data: *u8, len: usize, count: *usize) err[Error] {
+    if (len < 8 + 1024) { ret corrupt("pack index too short"); }
+    if (data[0] != 0xff || data[1] != 't' || data[2] != 'O' || data[3] != 'c' || be32(?data[4]) != 2) {
+        ret corrupt("pack index is not version 2");
+    }
+    val n: usize = be32(?data[8 + 255 * 4])::usize;
+    if (len < 8 + 1024 + n * (f.size + 8) + 2 * f.size) { ret corrupt("pack index too short"); }
+    @count = n;
+    ret err[Error].ok{};
+}
+
+fun compare(a: *u8, b: *u8, n: usize) i32 {
+    var i: usize = 0;
+    for (i < n) {
+        if (a[i] != b[i]) {
+            if (a[i] < b[i]) { ret -1; }
+            ret 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# the offset of `wanted` in the pack `p` indexes, or false when it lists none
+fun lookup(f: *Format, p: *Indexed, wanted: *Id, offset: *usize) bool {
+    val data:  *u8   = vector.items[u8](?p.index).data;
+    val len:   usize = vector.length[u8](?p.index);
+    val key:   *u8   = id.bytes(wanted);
+    val first: usize = key[0]::usize;
+    var lo:    usize = 0;
+    if (first > 0) { lo = be32(?data[8 + (first - 1) * 4])::usize; }
+    var hi: usize = be32(?data[8 + first * 4])::usize;
+    if (hi > p.count || lo > hi) { ret false; }
+    val ids: usize = 8 + 1024;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        val c:   i32   = compare(key, ?data[ids + mid * f.size], f.size);
+        if (c == 0) {
+            val small: usize = ids + p.count * (f.size + 4);
+            val word:  u32   = be32(?data[small + mid * 4]);
+            if ((word & 0x8000_0000) == 0) {
+                @offset = word::usize;
+                ret true;
+            }
+            val big: usize = small + p.count * 4 + (word & 0x7fff_ffff)::usize * 8;
+            if (big + 8 > len) { ret false; }
+            @offset = be64(?data[big])::usize;
+            ret true;
+        }
+        if (c < 0) { hi = mid; }
+        or         { lo = mid + 1; }
+    }
+    ret false;
+}
+
+fun base(ctx: ptr, wanted: *Id, out: *Object) err[Error] {
+    val l: *Local = ctx::*Local;
+    if (l.depth >= MAX_BASE_DEPTH) { ret corrupt("delta bases nested too deeply"); }
+    l.depth = l.depth + 1;
+    val got: err[Error] = read_verified(l, wanted, out);
+    l.depth = l.depth - 1;
+    ret got;
+}
+
+fun load(l: *Local, p: *Indexed) err[Error] {
+    if (p.loaded) { ret err[Error].ok{}; }
+    val data: res[Vector[u8], fs.FsError] = fs.read_bytes(?l.a, p.path);
+    if (sel data.err) { ret err[Error].err{repository.from_fs(data.err)}; }
+    p.data = data.ok;
+    pack.init(?p.pack, l.repo.format, vector.items[u8](?p.data).data, vector.length[u8](?p.data), ?l.a, ?l.inf, l::ptr, base);
+    p.loaded = true;
+    ret err[Error].ok{};
+}
+
+fun verify(l: *Local, wanted: *Id, value: Object) err[Error] {
+    var got: Id = object.id_of(l.repo.format, value.kind, value.data, value.len);
+    if (!id.equal(?got, wanted)) { ret err[Error].err{Error.mismatch{@wanted}}; }
+    val put: res[bool, A.Error] = map.insert[Id, Object](?l.seen, @wanted, value);
+    if (sel put.err) { ret err[Error].err{Error.alloc{put.err}}; }
+    ret err[Error].ok{};
+}
+
+fun loose_path(l: *Local, wanted: *Id) res[str, Error] {
+    var hex: [id.HEX_CAPACITY]u8;
+    id.hex(wanted, ?hex[0]);
+    var dir:    [3]u8              = [3]u8{hex[0], hex[1], 0};
+    val joined: res[str, StrError] = str_join(?l.a, l.repo.gitdir, "/objects/", ?dir[0], "/", ?hex[2]);
+    if (sel joined.err) { ret res[str, Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    ret res[str, Error].ok{joined.ok};
+}
+
+# reads a loose object; false in `found` when there is no such file
+fun loose(l: *Local, wanted: *Id, out: *Object, found: *bool) err[Error] {
+    @found = false;
+    val p: res[str, Error] = loose_path(l, wanted);
+    if (sel p.err) { ret err[Error].err{p.err}; }
+    var file: res[Vector[u8], fs.FsError] = fs.read_bytes(?l.a, p.ok);
+    if (sel file.err) {
+        if (repository.absent(file.err)) { ret err[Error].ok{}; }
+        ret err[Error].err{repository.from_fs(file.err)};
+    }
+    @found = true;
+    val src:    *u8               = vector.items[u8](?file.ok).data;
+    val n:      usize             = vector.length[u8](?file.ok);
+    var head:   [64]u8;
+    val peeked: res[usize, Error] = zstream.inflate_prefix(?l.inf, src, n, ?head[0], 64);
+    if (sel peeked.err) { ret err[Error].err{peeked.err}; }
+    var space: usize = 0;
+    for (space < peeked.ok && head[space] != ' ') { space = space + 1; }
+    var nul: usize = space;
+    for (nul < peeked.ok && head[nul] != 0) { nul = nul + 1; }
+    if (nul >= peeked.ok || space == 0 || nul == space + 1) { ret corrupt("loose object header"); }
+    val kind: object.Kind = object.kind_named(view(?head[0], space));
+    if (kind == object.NONE) { ret corrupt("loose object type"); }
+    var size: usize = 0;
+    var d:    usize = space + 1;
+    for (d < nul) {
+        if (head[d] < '0' || head[d] > '9' || size > 0xFFFF_FFFF_FFFF) { ret corrupt("loose object size"); }
+        size = size * 10 + (head[d] - '0')::usize;
+        d    = d + 1;
+    }
+    val total: usize             = nul + 1 + size;
+    val buf:   res[*u8, A.Error] = A.allocate[u8](?l.a, total);
+    if (sel buf.err) { ret err[Error].err{Error.alloc{buf.err}}; }
+    val inflated: res[usize, Error] = zstream.inflate_exact(?l.inf, src, n, buf.ok, total);
+    if (sel inflated.err) { ret err[Error].err{inflated.err}; }
+    @out = Object{kind: kind, data: ?buf.ok[nul + 1], len: size};
+    ret err[Error].ok{};
+}
+
+fun read_verified(l: *Local, wanted: *Id, out: *Object) err[Error] {
+    val known: opt[*Object] = map.get[Id, Object](?l.seen, wanted);
+    if (sel known.some) {
+        @out = @known.some;
+        ret err[Error].ok{};
+    }
+    var i: usize = 0;
+    for (i < vector.length[Indexed](?l.packs)) {
+        val slot: opt[*Indexed] = vector.get[Indexed](?l.packs, i);
+        i = i + 1;
+        if (sel slot.none) { cnt; }
+        val p:      *Indexed = slot.some;
+        var offset: usize    = 0;
+        if (!lookup(l.repo.format, p, wanted, ?offset)) { cnt; }
+        val loaded: err[Error] = load(l, p);
+        if (sel loaded.err) { ret loaded; }
+        var value: Object;
+        val made:  err[Error] = pack.object_at(?p.pack, offset, ?value);
+        if (sel made.err) { ret made; }
+        val checked: err[Error] = verify(l, wanted, value);
+        if (sel checked.err) { ret checked; }
+        @out = value;
+        ret err[Error].ok{};
+    }
+    var found: bool       = false;
+    var value: Object;
+    val got:   err[Error] = loose(l, wanted, ?value, ?found);
+    if (sel got.err) { ret got; }
+    if (!found)      { ret err[Error].err{Error.missing{@wanted}}; }
+    val checked: err[Error] = verify(l, wanted, value);
+    if (sel checked.err) { ret checked; }
+    @out = value;
+    ret err[Error].ok{};
+}
+
+fun read(ctx: ptr, wanted: *Id, out: *Object) err[Error] {
+    ret read_verified(ctx::*Local, wanted, out);
+}
+
+fun release(l: *Local) {
+    var i: usize = 0;
+    for (i < vector.length[Indexed](?l.packs)) {
+        val slot: opt[*Indexed] = vector.get[Indexed](?l.packs, i);
+        if (sel slot.some) {
+            if (slot.some.loaded) { pack.dnit(?slot.some.pack); }
+        }
+        i = i + 1;
+    }
+    map.dnit[Id, Object](?l.seen);
+    I.dnit(?l.inf);
+    arena.dnit(?l.ar);
+    val backing: *A.Allocator = l.backing;
+    A.deallocate[Local](backing, l, 1);
+}
+
+fun close(ctx: ptr) {
+    release(ctx::*Local);
+}
+
+fun list_packs(l: *Local) err[Error] {
+    val dir: res[str, Error] = repository.join(l.repo, "objects/pack");
+    if (sel dir.err) { ret err[Error].err{dir.err}; }
+    fin { str_free(l.repo.a, dir.ok); }
+    var listing: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(?l.a, dir.ok);
+    if (sel listing.err) {
+        if (repository.absent(listing.err)) { ret err[Error].ok{}; }
+        ret err[Error].err{repository.from_fs(listing.err)};
+    }
+    var i: usize = 0;
+    for (i < vector.length[fs.Listed](?listing.ok)) {
+        val slot: opt[*fs.Listed] = vector.get[fs.Listed](?listing.ok, i);
+        i = i + 1;
+        if (sel slot.none) { cnt; }
+        val entry: *fs.Listed = slot.some;
+        if (!sel entry.name) { cnt; }
+        val name: str = entry.name;
+        if (!str_ends_with(name, ".idx")) { cnt; }
+        val index_path: res[str, StrError] = str_join(?l.a, dir.ok, "/", name);
+        if (sel index_path.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        val stem: res[str, StrError] = str_copy_slice(?l.a, index_path.ok, 0, str_len(index_path.ok) - 4);
+        if (sel stem.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        val pack_path: res[str, StrError] = str_join(?l.a, stem.ok, ".pack");
+        if (sel pack_path.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        val index: res[Vector[u8], fs.FsError] = fs.read_bytes(?l.a, index_path.ok);
+        if (sel index.err) { ret err[Error].err{repository.from_fs(index.err)}; }
+        var p: Indexed;
+        p.index  = index.ok;
+        p.path   = pack_path.ok;
+        p.loaded = false;
+        val checked: err[Error] = check_index(l.repo.format, vector.items[u8](?p.index).data, vector.length[u8](?p.index), ?p.count);
+        if (sel checked.err) { ret checked; }
+        val pushed: res[usize, A.Error] = vector.push[Indexed](?l.packs, p);
+        if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+    }
+    ret err[Error].ok{};
+}
+
+# opens a store over the objects of `repo`, which stays open while the store is
+pub fun open(a: *A.Allocator, repo: *Repository, out: *Store) err[Error] {
+    val made: res[*Local, A.Error] = A.allocate[Local](a, 1);
+    if (sel made.err) { ret err[Error].err{Error.alloc{made.err}}; }
+    val l: *Local = made.ok;
+    l.backing = a;
+    l.repo    = repo;
+    l.depth   = 0;
+    val began: err[A.Error] = arena.init(?l.ar, a, 0);
+    if (sel began.err) {
+        A.deallocate[Local](a, l, 1);
+        ret err[Error].err{Error.alloc{began.err}};
+    }
+    arena.allocator(?l.a, ?l.ar);
+    val inf: res[I.Inflater, I.InflateError] = I.init(?l.a);
+    if (sel inf.err) {
+        arena.dnit(?l.ar);
+        A.deallocate[Local](a, l, 1);
+        ret err[Error].err{Error.alloc{A.Error.exhausted{}}};
+    }
+    l.inf   = inf.ok;
+    l.packs = vector.init[Indexed](?l.a);
+    l.seen  = map.init[Id, Object](?l.a);
+    val listed: err[Error] = list_packs(l);
+    if (sel listed.err) {
+        release(l);
+        ret listed;
+    }
+    @out = Store{ctx: l::ptr, format: repo.format, read: read, close: close};
+    ret err[Error].ok{};
+}

@@ -1,0 +1,154 @@
+# a repository on disk: where its git directory is and what format it hashes in
+
+use git.error;
+use git.error.Error;
+use git.format;
+use git.format.Format;
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.text.string.str_free;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.StrError;
+use std.types.string.str;
+use std.types.string.str_join;
+use std.types.view.View;
+use std.types.view.view;
+
+# ---
+# a:      owns `gitdir`
+# gitdir: the git directory: `.git` of a work tree, or a bare repository
+# format: the object format its config names, sha1 when it names none
+pub rec Repository {
+    a:      *A.Allocator;
+    gitdir: str;
+    format: *Format;
+}
+
+pub fun from_fs(e: fs.FsError) Error {
+    if (sel e.io)    { ret Error.io{e.io}; }
+    if (sel e.alloc) { ret Error.alloc{e.alloc}; }
+    ret Error.io{io_error.make(io_error.IO, io_error.OP_READ)};
+}
+
+# whether a composite read failed because the file is not there
+pub fun absent(e: fs.FsError) bool {
+    ret (sel e.io) && e.io.kind == io_error.NOT_FOUND;
+}
+
+# `gitdir` and `rest` joined, a str freed with str_free on the repository's allocator
+pub fun join(r: *Repository, rest: str) res[str, Error] {
+    val joined: res[str, StrError] = str_join(r.a, r.gitdir, "/", rest);
+    if (sel joined.err) { ret res[str, Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    ret res[str, Error].ok{joined.ok};
+}
+
+fun is_dir(p: str) bool {
+    val d: res[bool, io_error.Error] = fs.is_dir(p);
+    ret (sel d.ok) && d.ok;
+}
+
+fun space(c: u8) bool {
+    ret c == ' ' || c == '\t' || c == '\r';
+}
+
+fun lower(c: u8) u8 {
+    if (c >= 'A' && c <= 'Z') { ret c + 32; }
+    ret c;
+}
+
+# whether `v` is `lowercase` ignoring the case of letters
+fun folded(v: View, lowercase: str, n: usize) bool {
+    if (v.len != n) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        if (lower(v.data[i]) != lowercase[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# the value of `extensions.objectformat` in config text, empty when it is not set
+fun object_format(text: *u8, len: usize) View {
+    var section: View  = view(nil, 0);
+    var at:      usize = 0;
+    for (at < len) {
+        var end: usize = at;
+        for (end < len && text[end] != '\n') { end = end + 1; }
+        var s: usize = at;
+        var e: usize = end;
+        for (s < e && space(text[s])) { s = s + 1; }
+        for (e > s && space(text[e - 1])) { e = e - 1; }
+        at = end + 1;
+        if (s == e || text[s] == '#' || text[s] == ';') { cnt; }
+        if (text[s] == '[') {
+            section = view(?text[s], e - s);
+            cnt;
+        }
+        if (!folded(section, "[extensions]", 12))                          { cnt; }
+        if (e - s < 12 || !folded(view(?text[s], 12), "objectformat", 12)) { cnt; }
+        var v: usize = s + 12;
+        for (v < e && space(text[v])) { v = v + 1; }
+        if (v >= e || text[v] != '=') { cnt; }
+        v = v + 1;
+        for (v < e && space(text[v])) { v = v + 1; }
+        ret view(?text[v], e - v);
+    }
+    ret view(nil, 0);
+}
+
+fun read_format(r: *Repository) err[Error] {
+    val config: res[str, Error] = join(r, "config");
+    if (sel config.err) { ret err[Error].err{config.err}; }
+    fin { str_free(r.a, config.ok); }
+    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(r.a, config.ok);
+    if (sel text.err) {
+        if (absent(text.err)) { ret err[Error].ok{}; }
+        ret err[Error].err{from_fs(text.err)};
+    }
+    fin { vector.dnit[u8](?text.ok); }
+    val name: View = object_format(vector.items[u8](?text.ok).data, vector.length[u8](?text.ok));
+    if (name.len == 0) { ret err[Error].ok{}; }
+    val f: *Format = format.named(name);
+    if (f == nil) { ret err[Error].err{Error.format{error.message_with("", name)}}; }
+    r.format = f;
+    ret err[Error].ok{};
+}
+
+# finds the repository at `dir`: a work tree with a `.git` directory, or a
+# bare repository
+pub fun open(a: *A.Allocator, dir: str, out: *Repository) err[Error] {
+    var r:      Repository         = Repository{a: a, gitdir: nil, format: ?format.SHA1};
+    val dotgit: res[str, StrError] = str_join(a, dir, "/.git");
+    if (sel dotgit.err)    { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    if (is_dir(dotgit.ok)) { r.gitdir = dotgit.ok; }
+    or {
+        str_free(a, dotgit.ok);
+        val objects: res[str, StrError] = str_join(a, dir, "/objects");
+        if (sel objects.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        val bare: bool = is_dir(objects.ok);
+        str_free(a, objects.ok);
+        if (!bare) { ret err[Error].err{Error.url{error.message("no git repository at the path")}}; }
+        val copied: res[str, StrError] = str_join(a, dir, "");
+        if (sel copied.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        r.gitdir = copied.ok;
+    }
+    val formatted: err[Error] = read_format(?r);
+    if (sel formatted.err) {
+        str_free(a, r.gitdir);
+        ret formatted;
+    }
+    @out = r;
+    ret err[Error].ok{};
+}
+
+pub fun close(r: *Repository) {
+    if (r.gitdir != nil) { str_free(r.a, r.gitdir); }
+    r.gitdir = nil;
+}

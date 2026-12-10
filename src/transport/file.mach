@@ -1,0 +1,340 @@
+# file:// urls: a repository on this machine, read in place
+#
+# tags come from loose refs under refs/tags and from packed-refs, a loose ref
+# winning over a packed one of the same name, and each is peeled through the
+# repository's objects unless packed-refs already records its peel. a fetch is
+# a store over the repository itself, so nothing is copied.
+
+use git.error;
+use git.error.Error;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use git.object;
+use git.object.Object;
+use git.repository;
+use git.repository.Repository;
+use git.store;
+use git.store.Store;
+use git.store.local;
+use git.transport;
+use git.transport.Options;
+use git.transport.Tag;
+use git.transport.Transport;
+use A: std.allocator;
+use std.collections.map;
+use std.collections.map.Map;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.text.string.str_free;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.StrError;
+use std.types.string.str;
+use std.types.string.str_copy_slice;
+use std.types.string.str_join;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view;
+
+# tags that name tags, followed at most this far
+val MAX_PEEL: usize = 64;
+
+rec File {
+    a:    *A.Allocator;
+    repo: Repository;
+}
+
+fun bad_url(what: str) err[Error] {
+    ret err[Error].err{Error.url{error.message(what)}};
+}
+
+fun hex_digit(c: u8) i32 {
+    if (c >= '0' && c <= '9') { ret (c - '0')::i32; }
+    if (c >= 'a' && c <= 'f') { ret (c - 'a' + 10)::i32; }
+    if (c >= 'A' && c <= 'F') { ret (c - 'A' + 10)::i32; }
+    ret -1;
+}
+
+# the path a file url names, percent-decoded, allocated from `a`
+fun url_path(a: *A.Allocator, url: View, out: *str) err[Error] {
+    var rest: View = view(nil, 0);
+    if (url.len < 7) { ret bad_url("not a file url"); }
+    rest = view(?url.data[7], url.len - 7);
+    # file://localhost/path names this machine
+    val host: [9]u8 = "localhost";
+    var h:    usize = 0;
+    for (h < 9 && h < rest.len && rest.data[h] == host[h]) { h = h + 1; }
+    if (h == 9)                               { rest = view(?rest.data[9], rest.len - 9); }
+    if (rest.len == 0 || rest.data[0] != '/') { ret bad_url("a file url names a path on this machine, not a host"); }
+    # file:///C:/x is a windows path
+    if (rest.len >= 3 && rest.data[2] == ':') { rest = view(?rest.data[1], rest.len - 1); }
+    val made: res[*u8, A.Error] = A.allocate[u8](a, rest.len + 1);
+    if (sel made.err) { ret err[Error].err{Error.alloc{made.err}}; }
+    val p: *u8   = made.ok;
+    var n: usize = 0;
+    var i: usize = 0;
+    for (i < rest.len) {
+        var c: u8 = rest.data[i];
+        if (c == '%') {
+            if (i + 2 >= rest.len) { ret bad_url("percent escape cut short"); }
+            val hi: i32 = hex_digit(rest.data[i + 1]);
+            val lo: i32 = hex_digit(rest.data[i + 2]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) { ret bad_url("percent escape"); }
+            c = ((hi << 4) | lo)::u8;
+            i = i + 2;
+        }
+        p[n] = c;
+        n    = n + 1;
+        i    = i + 1;
+    }
+    p[n] = 0;
+    @out = p::str;
+    ret err[Error].ok{};
+}
+
+fun open(a: *A.Allocator, url: View, options: *Options, state: *ptr, f: **Format) err[Error] {
+    var dir:    str        = nil;
+    val parsed: err[Error] = url_path(a, url, ?dir);
+    if (sel parsed.err) { ret parsed; }
+    fin { str_free(a, dir); }
+    val made: res[*File, A.Error] = A.allocate[File](a, 1);
+    if (sel made.err) { ret err[Error].err{Error.alloc{made.err}}; }
+    val file: *File = made.ok;
+    file.a = a;
+    val opened: err[Error] = repository.open(a, dir, ?file.repo);
+    if (sel opened.err) {
+        A.deallocate[File](a, file, 1);
+        ret opened;
+    }
+    @state = file::ptr;
+    @f     = file.repo.format;
+    ret err[Error].ok{};
+}
+
+fun close(state: ptr) {
+    val file: *File = state::*File;
+    repository.close(?file.repo);
+    A.deallocate[File](file.a, file, 1);
+}
+
+fun fetch(state: ptr, wanted: *Id, out: *Store) err[Error] {
+    val file: *File = state::*File;
+    ret local.open(file.a, ?file.repo, out);
+}
+
+# a ref as found, before peeling
+rec Found {
+    name:   str;
+    id:     Id;
+    peeled: bool;
+}
+
+rec Refs {
+    a:     *A.Allocator;
+    f:     *Format;
+    found: Vector[Found];
+    index: Map[str, usize];
+}
+
+# records `name` (the part after refs/tags/), replacing an earlier one
+fun record(r: *Refs, name: View, value: Id, peeled: bool) err[Error] {
+    val copied: res[str, StrError] = str_copy_slice(r.a, name.data::str, 0, name.len);
+    if (sel copied.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+    var key: str         = copied.ok;
+    val had: opt[*usize] = map.get[str, usize](?r.index, ?key);
+    if (sel had.some) {
+        val slot: opt[*Found] = vector.get[Found](?r.found, @had.some);
+        if (sel slot.some) {
+            str_free(r.a, key);
+            slot.some.id     = value;
+            slot.some.peeled = peeled;
+        }
+        ret err[Error].ok{};
+    }
+    val pushed: res[usize, A.Error] = vector.push[Found](?r.found, Found{name: key, id: value, peeled: peeled});
+    if (sel pushed.err) {
+        str_free(r.a, key);
+        ret err[Error].err{Error.alloc{pushed.err}};
+    }
+    val put: res[bool, A.Error] = map.insert[str, usize](?r.index, key, pushed.ok);
+    if (sel put.err) { ret err[Error].err{Error.alloc{put.err}}; }
+    ret err[Error].ok{};
+}
+
+fun malformed(what: str) err[Error] {
+    ret err[Error].err{Error.corrupt{error.message(what)}};
+}
+
+fun packed(r: *Refs, repo: *Repository) err[Error] {
+    val p: res[str, Error] = repository.join(repo, "packed-refs");
+    if (sel p.err) { ret err[Error].err{p.err}; }
+    fin { str_free(repo.a, p.ok); }
+    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(r.a, p.ok);
+    if (sel text.err) {
+        if (repository.absent(text.err)) { ret err[Error].ok{}; }
+        ret err[Error].err{repository.from_fs(text.err)};
+    }
+    fin { vector.dnit[u8](?text.ok); }
+    val data: *u8   = vector.items[u8](?text.ok).data;
+    val len:  usize = vector.length[u8](?text.ok);
+    val hex:  usize = r.f.size * 2;
+    # the tag the last ref line recorded, which a `^` line peels
+    var last: View  = view(nil, 0);
+    var at:   usize = 0;
+    for (at < len) {
+        var end: usize = at;
+        for (end < len && data[end] != '\n') { end = end + 1; }
+        var line: View = view(?data[at], end - at);
+        at = end + 1;
+        if (line.len > 0 && line.data[line.len - 1] == '\r') { line.len = line.len - 1; }
+        if (line.len == 0 || line.data[0] == '#')            { cnt; }
+        if (line.data[0] == '^') {
+            var peel: Id;
+            if (line.len != 1 + hex || !id.parse(?line.data[1], hex, r.f.size, ?peel)) { ret malformed("packed-refs peel line"); }
+            if (last.len > 0) {
+                val kept: err[Error] = record(r, last, peel, true);
+                if (sel kept.err) { ret kept; }
+            }
+            cnt;
+        }
+        var value: Id;
+        if (line.len < hex + 2 || line.data[hex] != ' ' || !id.parse(line.data, hex, r.f.size, ?value)) {
+            ret malformed("packed-refs line");
+        }
+        val name: View = view(?line.data[hex + 1], line.len - hex - 1);
+        last = view(nil, 0);
+        var tag_name: View;
+        val prefix:   [10]u8 = "refs/tags/";
+        if (name.len <= 10) { cnt; }
+        var i: usize = 0;
+        for (i < 10 && name.data[i] == prefix[i]) { i = i + 1; }
+        if (i != 10) { cnt; }
+        tag_name = view(?name.data[10], name.len - 10);
+        val kept: err[Error] = record(r, tag_name, value, false);
+        if (sel kept.err) { ret kept; }
+        last = tag_name;
+    }
+    ret err[Error].ok{};
+}
+
+# reads the loose refs under `dir`, whose names start `prefix` under refs/tags
+fun loose(r: *Refs, dir: str, prefix: str) err[Error] {
+    var listing: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(r.a, dir);
+    if (sel listing.err) {
+        if (repository.absent(listing.err)) { ret err[Error].ok{}; }
+        ret err[Error].err{repository.from_fs(listing.err)};
+    }
+    fin { fs.listed_dnit(?listing.ok); }
+    var i: usize = 0;
+    for (i < vector.length[fs.Listed](?listing.ok)) {
+        val slot: opt[*fs.Listed] = vector.get[fs.Listed](?listing.ok, i);
+        i = i + 1;
+        if (sel slot.none) { cnt; }
+        val entry: *fs.Listed = slot.some;
+        if (!sel entry.name) { ret malformed("a ref name that is not utf-8"); }
+        val leaf: str                = entry.name;
+        val full: res[str, StrError] = str_join(r.a, dir, "/", leaf);
+        if (sel full.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        fin { str_free(r.a, full.ok); }
+        val name: res[str, StrError] = str_join(r.a, prefix, leaf);
+        if (sel name.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+        fin { str_free(r.a, name.ok); }
+        val is_dir: res[bool, io_error.Error] = fs.is_dir(full.ok);
+        if (sel is_dir.ok) {
+            if (is_dir.ok) {
+                val sub_prefix: res[str, StrError] = str_join(r.a, name.ok, "/");
+                if (sel sub_prefix.err) { ret err[Error].err{Error.alloc{A.Error.exhausted{}}}; }
+                fin { str_free(r.a, sub_prefix.ok); }
+                val walked: err[Error] = loose(r, full.ok, sub_prefix.ok);
+                if (sel walked.err) { ret walked; }
+                cnt;
+            }
+        }
+        var text: res[Vector[u8], fs.FsError] = fs.read_bytes(r.a, full.ok);
+        if (sel text.err) { ret err[Error].err{repository.from_fs(text.err)}; }
+        fin { vector.dnit[u8](?text.ok); }
+        val data: *u8   = vector.items[u8](?text.ok).data;
+        var len:  usize = vector.length[u8](?text.ok);
+        for (len > 0 && (data[len - 1] == '\n' || data[len - 1] == '\r')) { len = len - 1; }
+        var value: Id;
+        if (!id.parse(data, len, r.f.size, ?value)) { ret malformed("a loose tag ref that is not an object id"); }
+        val kept: err[Error] = record(r, view(name.ok, str_len(name.ok)), value, false);
+        if (sel kept.err) { ret kept; }
+    }
+    ret err[Error].ok{};
+}
+
+# follows tag objects from `value` to what they finally name
+fun peel(s: *Store, value: Id, out: *Id) err[Error] {
+    var at:    Id    = value;
+    var steps: usize = 0;
+    for (steps < MAX_PEEL) {
+        var o:    Object;
+        val read: err[Error] = store.read(s, ?at, ?o);
+        if (sel read.err) { ret read; }
+        if (o.kind != object.TAG) {
+            @out = at;
+            ret err[Error].ok{};
+        }
+        val hex: usize = s.format.size * 2;
+        if (o.len < 7 + hex || !id.parse(?o.data[7], hex, s.format.size, ?at)) { ret malformed("tag object"); }
+        steps = steps + 1;
+    }
+    ret malformed("tags nested too deeply");
+}
+
+fun tags(state: ptr, a: *A.Allocator, out: *Vector[Tag]) err[Error] {
+    val file: *File = state::*File;
+    var r:    Refs  = Refs{a: a, f: file.repo.format, found: vector.init[Found](a), index: map.init[str, usize](a)};
+    fin {
+        var i: usize = 0;
+        for (i < vector.length[Found](?r.found)) {
+            val slot: opt[*Found] = vector.get[Found](?r.found, i);
+            if (sel slot.some) {
+                if (slot.some.name != nil) { str_free(a, slot.some.name); }
+            }
+            i = i + 1;
+        }
+        vector.dnit[Found](?r.found);
+        map.dnit[str, usize](?r.index);
+    }
+    val from_packed: err[Error] = packed(?r, ?file.repo);
+    if (sel from_packed.err) { ret from_packed; }
+    val dir: res[str, Error] = repository.join(?file.repo, "refs/tags");
+    if (sel dir.err) { ret err[Error].err{dir.err}; }
+    fin { str_free(file.repo.a, dir.ok); }
+    val from_loose: err[Error] = loose(?r, dir.ok, "");
+    if (sel from_loose.err) { ret from_loose; }
+    var s:      Store;
+    val opened: err[Error] = local.open(a, ?file.repo, ?s);
+    if (sel opened.err) { ret opened; }
+    fin { store.close(?s); }
+    var i: usize = 0;
+    for (i < vector.length[Found](?r.found)) {
+        val slot: opt[*Found] = vector.get[Found](?r.found, i);
+        i = i + 1;
+        if (sel slot.none) { cnt; }
+        val found: *Found = slot.some;
+        var named: Id     = found.id;
+        if (!found.peeled) {
+            val peeled: err[Error] = peel(?s, found.id, ?named);
+            if (sel peeled.err) { ret peeled; }
+        }
+        val pushed: res[usize, A.Error] = vector.push[Tag](out, Tag{name: found.name, id: named});
+        if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+        # the list owns the name now
+        found.name = nil;
+    }
+    transport.sort_tags(out);
+    ret err[Error].ok{};
+}
+
+pub val TRANSPORT: Transport = Transport{name: "file", open: open, tags: tags, fetch: fetch, close: close};
