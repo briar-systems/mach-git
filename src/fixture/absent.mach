@@ -1,0 +1,15 @@
+# the fixture's shell where the host cannot start a process: nothing runs
+
+use A: std.allocator;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.size.usize;
+use std.types.string.str;
+
+pub fun run(command: str) bool {
+    ret false;
+}
+
+pub fun current_dir(a: *A.Allocator, out: *u8, capacity: usize) bool {
+    ret false;
+}

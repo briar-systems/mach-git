@@ -1,6 +1,7 @@
 # fixture repositories for the tests, built by test/fixture.sh with the git cli
 #
-# each test builds its own under out/fixture/<name>, since tests run at once.
+# each test builds its own under out/fixture/<name>, since tests run at once. where the host
+# cannot start a process there is no shell, so no fixture is built and the tests skip
 
 use git.id;
 use git.id.Id;
@@ -12,18 +13,22 @@ use fs: std.filesystem;
 use std.format;
 use std.io.writer;
 use std.memory;
-use std.process.env;
-use std.process.exec;
-use system_os: std.system.os;
+use std.system.capability;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
-use std.types.string.OwnedString;
-use std.types.string.owned_dnit;
 use std.types.string.str;
+
+# what std.process.exec needs of a host
+$if (capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS) {
+    use shell: git.fixture.spawned;
+}
+$or {
+    use shell: git.fixture.absent;
+}
 
 # a fixture's directory, absolute, nul-terminated
 pub rec Fixture {
@@ -32,9 +37,7 @@ pub rec Fixture {
 
 # runs `command` through the shell, true when it exits 0
 pub fun run(command: str) bool {
-    val ran: res[exec.ExitStatus, exec.Error] = exec.run_shell(command, nil, system_os.Environment.inherit{});
-    if (sel ran.err) { ret false; }
-    ret exec.exited(ran.ok) && exec.code(ran.ok) == 0;
+    ret shell.run(command);
 }
 
 # whether a git cli is on the path, without which no fixture is built
@@ -53,13 +56,11 @@ pub fun empty(a: *A.Allocator, name: str, out: *Fixture) bool {
 }
 
 fun make(a: *A.Allocator, name: str, repos: bool, out: *Fixture) bool {
-    val cwd: res[OwnedString, env.EnvError] = env.current_dir(a);
-    if (sel cwd.err) { ret false; }
-    var here: OwnedString = cwd.ok;
-    fin { owned_dnit(?here); }
+    var here: [1024]u8;
+    if (!shell.current_dir(a, ?here[0], 1024)) { ret false; }
     var mem:   writer.Memory;
     var w:     writer.Writer                  = writer.memory(?mem, ?out.dir[0], 1024);
-    val wrote: res[usize, format.FormatError] = format.format(?w, "{}/out/fixture/{}", here.data, name);
+    val wrote: res[usize, format.FormatError] = format.format(?w, "{}/out/fixture/{}", ?here[0], name);
     if (sel wrote.err) { ret false; }
     out.dir[mem.len] = 0;
     var cmd:  [2048]u8;

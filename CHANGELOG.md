@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A consumer builds for a host that cannot start a process, such as wasi-wasm32. The test fixture's shell sits behind a capability gate, so its `std.process.exec` import no longer reaches every build through `#[testing] use git.fixture` (#7).
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
