@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-10
+
+### Fixed
+
+- A library importing `git.repository` builds for a host with no processes, such as wasi. The test fixture's shell is its own member behind the process capability, and where it is absent the fixture tests skip (#7).
+
 ### Fixed
 
 - A consumer builds for a host that cannot start a process, such as wasi-wasm32. The test fixture's shell sits behind a capability gate, so its `std.process.exec` import no longer reaches every build through `#[testing] use git.fixture` (#7).
