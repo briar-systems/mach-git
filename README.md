@@ -1,13 +1,66 @@
 # mach-git
 
+A read-only git client for [Mach](https://github.com/briar-systems/mach): list
+a remote's tags and write one commit's tree into a directory, with no git
+binary. It speaks smart HTTP protocol v2 over
+[mach-fetch](https://github.com/briar-systems/mach-fetch) and reads local
+repositories through `file://`. There is no push, merge, index, working tree or
+history walk.
+
+```mach
+var opened: res[remote.Remote, error.Error] = remote.open(?a, "https://github.com/briar-systems/mach-std",
+    remote.options(?anchors.bundle.store));
+if (sel opened.err) { ret 1; }
+var r: remote.Remote = opened.ok;
+fin { remote.close(?r); }
+
+var tags: res[Vector[remote.Tag], error.Error] = remote.tags(?r, ?a);
+if (sel tags.err) { ret 2; }
+fin { remote.tags_dnit(?a, ?tags.ok); }
+# each tag is a name and the commit it peels to, ordered by name
+
+val wrote: err[error.Error] = remote.fetch(?r, ?commit, "dep/std");
+```
+
+Import modules by source path: `use git.remote;`, `use git.error;`.
+
+## Design
+
+- **Transports** are rows of a scheme table, each a member of
+  `git.transport.Transport`: open from a url, list tags, fetch one commit into
+  an object store. `https://` and `http://` are smart HTTP v2 (`ls-refs` with
+  `peel`, then a depth 1 `fetch` of one `want`). `file://` reads a repository
+  in place. `ssh://`, `git://` and `host:path` are refused with an error naming
+  the transport they would need.
+- **Object stores** (`git.store.Store`) return an object only once its content
+  hashes to the id asked for. A fetched pack is checked against its trailer,
+  every entry hashed and its OFS and REF deltas resolved, all in memory. A
+  local repository is read from loose objects and version 2 pack indexes.
+- **Object formats** are data (`git.format`): ids, tree entries, delta bases
+  and pack trailers take their width from the repository's format, so SHA-256
+  repositories are a new row. SHA-1 comes from `std.compat.sha1`.
+- **Trees** are written with their modes: the executable bit, symlinks, and a
+  submodule as an empty directory. A name that is empty, `.`, `..`, `.git`, or
+  holds a separator is refused, and so is an entry whose path already exists.
+  The destination is created, or must be empty.
+- **Errors** are values (`git.error.Error`), carrying the server's own message
+  from an `ERR` line or the error sideband.
+
+HTTPS is verified against the trust anchors passed in `Options`, typically a
+system bundle loaded with mach-tls's `tls.cert.bundle`. Credentials for
+private repositories are not supported yet.
+
 ## Build
 
 ```sh
 mach dep pull .
 mach build .
-mach run .
 mach test . --timeout 5m
 ```
+
+The tests build fixture repositories with the git cli (`test/fixture.sh`) and
+skip without one. One test reads github.com over HTTPS and skips when the host
+is unreachable.
 
 ## Workflow
 
