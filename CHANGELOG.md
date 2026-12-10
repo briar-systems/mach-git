@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
+### Added
+
+- `remote.refs` lists a remote's refs under a prefix, such as `refs/heads/` or `refs/tags/`, each with the commit it peels to (#4).
+- `remote.files` reads named files at a commit without fetching the rest of its tree: over https two fetches whatever the count, a `filter blob:none` fetch of the trees and then one of the wanted blobs, and over `file://` a read in place (#4).
+- `repository.init` writes an empty repository with a named initial branch (#4).
+
+### Changed
+
+- Breaking: a listed ref is a `Ref` where it was a `Tag`, and `tags` is the listing under `refs/tags/`. The transport contract gains the calls that fetch trees and objects (#4).
+
 ### Added
 
 - `remote.refs(r, a, prefix)` lists the refs under any prefix, such as `refs/heads/`, each with the object it peels to. `remote.tags` is `refs` under `refs/tags/` (#4).
