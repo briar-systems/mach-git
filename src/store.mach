@@ -1,0 +1,50 @@
+# the object store contract: objects by id, whatever holds them
+#
+# a member is a pack fetched over the wire, held in memory and indexed as it is
+# read, or a repository on disk with loose objects and indexed packs. tree
+# materialisation reads through this contract only, so a member added later
+# (an archive, another transport's pack) costs nothing above it.
+#
+# a member returns an object only once its content hashes to the id it was
+# asked for, so everything above trusts what it reads.
+
+use git.error.Error;
+use git.format.Format;
+use git.id.Id;
+use git.object;
+use git.object.Object;
+use std.types.error.err;
+
+# reads the object `id` into `out`, whose bytes the store owns until closed
+pub def ReadFun: fun(ptr, *Id, *Object) err[Error];
+# releases everything the store holds
+pub def CloseFun: fun(ptr);
+
+# ---
+# ctx:    the member's state
+# format: the format its ids are in
+# read:   reads one object by id
+# close:  releases the member
+pub rec Store {
+    ctx:    ptr;
+    format: *Format;
+    read:   ReadFun;
+    close:  CloseFun;
+}
+
+pub fun read(s: *Store, id: *Id, out: *Object) err[Error] {
+    ret s.read(s.ctx, id, out);
+}
+
+# reads `id`, which must be an object of `kind`
+pub fun read_kind(s: *Store, id: *Id, kind: object.Kind, out: *Object) err[Error] {
+    val got: err[Error] = s.read(s.ctx, id, out);
+    if (sel got.err)      { ret got; }
+    if (out.kind != kind) { ret err[Error].err{Error.kind{@id}}; }
+    ret err[Error].ok{};
+}
+
+pub fun close(s: *Store) {
+    if (s.close != nil) { s.close(s.ctx); }
+    s.ctx = nil;
+}

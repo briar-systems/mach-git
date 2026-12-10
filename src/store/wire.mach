@@ -1,0 +1,322 @@
+# a pack as a fetch delivers it: in memory, with no index, indexed as it is read
+#
+# every entry is inflated once in pack order. whole objects are hashed as they
+# come, and deltas are resolved after, in passes, since a REF_DELTA's base may
+# itself be a delta or come later in the pack. an object is found by the id its
+# content hashed to, so a read returns nothing the pack did not prove. the
+# pack's trailer is checked before any entry is read.
+
+use I: deflate.inflate;
+use deflate.zlib;
+use git.error;
+use git.error.Error;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use git.object;
+use git.object.Object;
+use git.pack;
+use git.store.Store;
+use A: std.allocator;
+use std.allocator.arena;
+use std.collections.map;
+use std.collections.map.MapKeyed;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.crypto.hash.siphash;
+use io_error: std.io.error;
+use std.memory;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+rec Wire {
+    backing: *A.Allocator;
+    ar:      arena.Arena;
+    a:       A.Allocator;
+    inf:     zlib.Decompressor;
+    pack:    pack.Pack;
+    # every object's id, to the offset of its entry
+    ids: MapKeyed[Id, usize];
+}
+
+fun corrupt(what: str) err[Error] {
+    ret err[Error].err{Error.corrupt{error.message(what)}};
+}
+
+fun be32(p: *u8) u32 {
+    ret (p[0]::u32 << 24) | (p[1]::u32 << 16) | (p[2]::u32 << 8) | p[3]::u32;
+}
+
+fun find(w: *Wire, wanted: *Id, out: *Object) err[Error] {
+    val at: opt[*usize] = map.get_keyed[Id, usize](?w.ids, wanted);
+    if (sel at.none) { ret err[Error].err{Error.missing{@wanted}}; }
+    var key: usize        = @at.some;
+    val got: opt[*Object] = map.get[usize, Object](?w.pack.resolved, ?key);
+    if (sel got.none) { ret err[Error].err{Error.missing{@wanted}}; }
+    @out = @got.some;
+    ret err[Error].ok{};
+}
+
+fun base(ctx: ptr, wanted: *Id, out: *Object) err[Error] {
+    ret find(ctx::*Wire, wanted, out);
+}
+
+fun read(ctx: ptr, wanted: *Id, out: *Object) err[Error] {
+    ret find(ctx::*Wire, wanted, out);
+}
+
+fun release(w: *Wire) {
+    pack.dnit(?w.pack);
+    map.dnit_keyed[Id, usize](?w.ids);
+    zlib.dnit(?w.inf);
+    arena.dnit(?w.ar);
+    val backing: *A.Allocator = w.backing;
+    A.deallocate[Wire](backing, w, 1);
+}
+
+fun close(ctx: ptr) {
+    release(ctx::*Wire);
+}
+
+fun index(w: *Wire, value: Object, at: usize) err[Error] {
+    val name: Id                 = object.id_of(w.pack.format, value.kind, value.data, value.len);
+    val put:  res[bool, A.Error] = map.insert_keyed[Id, usize](?w.ids, name, at);
+    if (sel put.err) { ret err[Error].err{Error.alloc{put.err}}; }
+    ret err[Error].ok{};
+}
+
+fun scan(w: *Wire, f: *Format, data: *u8, len: usize, pending: *Vector[usize]) err[Error] {
+    if (len < 12 + f.size)                                                    { ret corrupt("pack too short"); }
+    if (data[0] != 'P' || data[1] != 'A' || data[2] != 'C' || data[3] != 'K') { ret corrupt("not a pack"); }
+    val version: u32 = be32(?data[4]);
+    if (version != 2 && version != 3) { ret corrupt("pack version"); }
+    val count: u32   = be32(?data[8]);
+    val end:   usize = len - f.size;
+    var sum:   [32]u8;
+    f.hash(data, end, nil, 0, ?sum[0]);
+    if (!memory.equal[u8](?sum[0], ?data[end], f.size)) { ret corrupt("pack checksum"); }
+    var at: usize = 12;
+    var i:  u32   = 0;
+    for (i < count) {
+        var e:      pack.Entry;
+        val parsed: err[Error] = pack.entry(f, data, end, at, ?e);
+        if (sel parsed.err) { ret parsed; }
+        var bytes:    *u8        = nil;
+        var used:     usize      = 0;
+        val inflated: err[Error] = pack.inflate(?w.pack, ?e, ?bytes, ?used);
+        if (sel inflated.err) { ret inflated; }
+        if (e.kind == pack.OFS_DELTA || e.kind == pack.REF_DELTA) {
+            val kept: err[Error] = pack.keep_inflated(?w.pack, at, e.kind, bytes, e.size);
+            if (sel kept.err) { ret kept; }
+            val pushed: res[usize, A.Error] = vector.push[usize](pending, at);
+            if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+        }
+        or {
+            val value: Object     = Object{kind: e.kind, data: bytes, len: e.size};
+            val kept:  err[Error] = pack.remember(?w.pack, at, value);
+            if (sel kept.err) { ret kept; }
+            val named: err[Error] = index(w, value, at);
+            if (sel named.err) { ret named; }
+        }
+        at = e.data + used;
+        if (at > end) { ret corrupt("pack entry past the trailer"); }
+        i = i + 1;
+    }
+    if (at != end) { ret corrupt("bytes between the last entry and the trailer"); }
+    ret err[Error].ok{};
+}
+
+# resolves the deltas a scan left, a pass at a time, until every one is named
+fun resolve(w: *Wire, pending: *Vector[usize]) err[Error] {
+    var left: Vector[usize] = vector.init[usize](w.backing);
+    fin { vector.dnit[usize](?left); }
+    for (vector.length[usize](pending) > 0) {
+        vector.clear[usize](?left);
+        var first_missing: Error;
+        var i:             usize = 0;
+        for (i < vector.length[usize](pending)) {
+            val slot: opt[*usize] = vector.get[usize](pending, i);
+            i = i + 1;
+            if (sel slot.none) { cnt; }
+            val at:    usize      = @slot.some;
+            var value: Object;
+            val made:  err[Error] = pack.object_at(?w.pack, at, ?value);
+            if (sel made.err) {
+                if (!sel made.err.missing)            { ret made; }
+                if (vector.length[usize](?left) == 0) { first_missing = made.err; }
+                val pushed: res[usize, A.Error] = vector.push[usize](?left, at);
+                if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+                cnt;
+            }
+            val named: err[Error] = index(w, value, at);
+            if (sel named.err) { ret named; }
+        }
+        # a pass that named nothing leaves bases no pass will find
+        if (vector.length[usize](?left) == vector.length[usize](pending)) { ret err[Error].err{first_missing}; }
+        vector.clear[usize](pending);
+        var j: usize = 0;
+        for (j < vector.length[usize](?left)) {
+            val slot: opt[*usize] = vector.get[usize](?left, j);
+            if (sel slot.some) {
+                val pushed: res[usize, A.Error] = vector.push[usize](pending, @slot.some);
+                if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+            }
+            j = j + 1;
+        }
+    }
+    ret err[Error].ok{};
+}
+
+# reads the pack in `data`, which stays alive and unchanged until the store is
+# closed, and opens a store over its objects
+pub fun open(a: *A.Allocator, f: *Format, data: *u8, len: usize, out: *Store) err[Error] {
+    val key: opt[siphash.Key] = siphash.random_key();
+    if (sel key.none) { ret err[Error].err{Error.io{io_error.make(io_error.OTHER, io_error.OP_READ)}}; }
+    val made: res[*Wire, A.Error] = A.allocate[Wire](a, 1);
+    if (sel made.err) { ret err[Error].err{Error.alloc{made.err}}; }
+    val w: *Wire = made.ok;
+    w.backing = a;
+    val began: err[A.Error] = arena.init(?w.ar, a, 0);
+    if (sel began.err) {
+        A.deallocate[Wire](a, w, 1);
+        ret err[Error].err{Error.alloc{began.err}};
+    }
+    arena.allocator(?w.a, ?w.ar);
+    val inf: res[zlib.Decompressor, I.InflateError] = zlib.init(?w.a);
+    if (sel inf.err) {
+        arena.dnit(?w.ar);
+        A.deallocate[Wire](a, w, 1);
+        ret err[Error].err{Error.alloc{A.Error.exhausted{}}};
+    }
+    w.inf = inf.ok;
+    w.ids = map.init_keyed[Id, usize](?w.a, key.some);
+    pack.init(?w.pack, f, data, len, ?w.a, ?w.inf, w::ptr, base);
+    var pending: Vector[usize] = vector.init[usize](a);
+    fin { vector.dnit[usize](?pending); }
+    val scanned: err[Error] = scan(w, f, data, len, ?pending);
+    if (sel scanned.err) {
+        release(w);
+        ret scanned;
+    }
+    val resolved: err[Error] = resolve(w, ?pending);
+    if (sel resolved.err) {
+        release(w);
+        ret resolved;
+    }
+    @out = Store{ctx: w::ptr, format: f, read: read, close: close};
+    ret err[Error].ok{};
+}
+
+#[testing]
+use git.fixture;
+#[testing]
+use git.format;
+#[testing]
+use git.store;
+#[testing]
+use git.tree;
+#[testing]
+use std.allocator.page;
+#[testing]
+use fs: std.filesystem;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
+
+# how many entries of each pack type the pack holds, indexed by type
+#[testing]
+fun count_kinds(f: *Format, data: *u8, len: usize, counts: *[8]usize) bool {
+    var ar:      arena.Arena;
+    var backing: A.Allocator;
+    page.make(?backing);
+    arena.init(?ar, ?backing, 0);
+    fin { arena.dnit(?ar); }
+    var a: A.Allocator;
+    arena.allocator(?a, ?ar);
+    val made: res[zlib.Decompressor, I.InflateError] = zlib.init(?a);
+    if (sel made.err) { ret false; }
+    var inf: zlib.Decompressor = made.ok;
+    var p:   pack.Pack;
+    pack.init(?p, f, data, len, ?a, ?inf, nil, nil);
+    var at: usize = 12;
+    var i:  u32   = 0;
+    for (i < be32(?data[8])) {
+        var e:      pack.Entry;
+        val parsed: err[Error] = pack.entry(f, data, len - f.size, at, ?e);
+        if (sel parsed.err) { ret false; }
+        var bytes:    *u8        = nil;
+        var used:     usize      = 0;
+        val inflated: err[Error] = pack.inflate(?p, ?e, ?bytes, ?used);
+        if (sel inflated.err) { ret false; }
+        counts[0][e.kind::usize] = counts[0][e.kind::usize] + 1;
+        at                       = e.data + used;
+        i                        = i + 1;
+    }
+    ret true;
+}
+
+# reads a fixture pack, checks it holds deltas of `kind`, and writes HEAD's tree from it
+#[testing]
+fun pack_writes_head(name: str, file: str, kind: u8) i32 {
+    var a: A.Allocator;
+    page.make(?a);
+    var fx: fixture.Fixture;
+    if (!fixture.have_git())           { ret 77; }
+    if (!fixture.build(?a, name, ?fx)) { ret 1; }
+    var buf:  [2048]u8;
+    var data: res[Vector[u8], fs.FsError] = fs.read_bytes(?a, fixture.path(?fx, file, ?buf[0]));
+    if (sel data.err) { ret 2; }
+    fin { vector.dnit[u8](?data.ok); }
+    val bytes:  *u8   = vector.items[u8](?data.ok).data;
+    val len:    usize = vector.length[u8](?data.ok);
+    var counts: [8]usize;
+    if (!count_kinds(?format.SHA1, bytes, len, ?counts)) { ret 3; }
+    if (counts[kind::usize] == 0)                        { ret 4; }
+    var head: Id;
+    if (!fixture.read_id(?a, ?fx, "head", ?head)) { ret 5; }
+    var s:      Store;
+    val opened: err[Error] = open(?a, ?format.SHA1, bytes, len, ?s);
+    if (sel opened.err) { ret 6; }
+    fin { store.close(?s); }
+    var out:   [2048]u8;
+    val wrote: err[Error] = tree.materialise(?s, ?a, ?head, fixture.path(?fx, "out", ?out[0]));
+    if (sel wrote.err)                { ret 7; }
+    if (!fixture.matches(?fx, "out")) { ret 8; }
+    ret 0;
+}
+
+test wire__ofs_deltas {
+    ret pack_writes_head("wire_ofs", "ofs.pack", pack.OFS_DELTA);
+}
+
+test wire__ref_deltas {
+    ret pack_writes_head("wire_ref", "ref.pack", pack.REF_DELTA);
+}
+
+test wire__refuses_a_damaged_pack {
+    var a: A.Allocator;
+    page.make(?a);
+    var fx: fixture.Fixture;
+    if (!fixture.have_git())                     { ret 77; }
+    if (!fixture.build(?a, "wire_damaged", ?fx)) { ret 1; }
+    var buf:  [2048]u8;
+    var data: res[Vector[u8], fs.FsError] = fs.read_bytes(?a, fixture.path(?fx, "ofs.pack", ?buf[0]));
+    if (sel data.err) { ret 2; }
+    fin { vector.dnit[u8](?data.ok); }
+    val bytes: *u8   = vector.items[u8](?data.ok).data;
+    val len:   usize = vector.length[u8](?data.ok);
+    var s:     Store;
+    # a cut pack, then one changed byte
+    val cut: err[Error] = open(?a, ?format.SHA1, bytes, len - 1, ?s);
+    if (!sel cut.err) { ret 3; }
+    bytes[len / 2] = bytes[len / 2] ^ 1;
+    val changed: err[Error] = open(?a, ?format.SHA1, bytes, len, ?s);
+    if (!sel changed.err)         { ret 4; }
+    if (!sel changed.err.corrupt) { ret 5; }
+    ret 0;
+}

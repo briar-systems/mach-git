@@ -1,0 +1,329 @@
+# a remote repository: open one from a url, list its tags, fetch one commit's tree
+#
+#     var r: res[remote.Remote, error.Error] = remote.open(?a, url, remote.options(?trust));
+#     var tags: res[Vector[remote.Tag], error.Error] = remote.tags(?r.ok, ?a);
+#     val wrote: err[error.Error] = remote.fetch(?r.ok, ?tag.id, "dep/std");
+#     remote.close(?r.ok);
+#
+# the url's scheme picks the transport from SCHEMES. a scheme with no member
+# is refused naming what it would need, never tried some other way.
+
+use git.error;
+use git.error.Error;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use git.store;
+use git.store.Store;
+use git.transport;
+use git.transport.Transport;
+use git.transport.file;
+use git.transport.smart;
+use git.tree;
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view;
+
+fwd transport.Options;
+fwd transport.Tag;
+fwd transport.options;
+fwd transport.tags_dnit;
+
+# a url prefix and the transport that reads it, or why none does
+# ---
+# prefix:    the scheme as a url spells it, with `://`
+# transport: its member, nil for a scheme refused
+# missing:   for a refused scheme, the transport it would need
+rec Scheme {
+    prefix:    str;
+    transport: *Transport;
+    missing:   str;
+}
+
+val SCHEME_COUNT: usize                = 7;
+val SCHEMES:      [SCHEME_COUNT]Scheme = [SCHEME_COUNT]Scheme{
+    Scheme{prefix: "https://", transport: ?smart.TRANSPORT, missing: nil},
+    Scheme{prefix: "http://", transport: nil, missing: "http without tls is not offered, use https"},
+    Scheme{prefix: "file://", transport: ?file.TRANSPORT, missing: nil},
+    Scheme{prefix: "ssh://", transport: nil, missing: "ssh is not a transport here yet"},
+    Scheme{prefix: "git+ssh://", transport: nil, missing: "ssh is not a transport here yet"},
+    Scheme{prefix: "ssh+git://", transport: nil, missing: "ssh is not a transport here yet"},
+    Scheme{prefix: "git://", transport: nil, missing: "the git daemon protocol is not a transport here"},
+};
+
+# ---
+# a:         the allocator the remote was opened with
+# transport: its member
+# state:     the member's state
+# format:    the object format the remote's ids are in
+pub rec Remote {
+    a:         *A.Allocator;
+    transport: *Transport;
+    state:     ptr;
+    format:    *Format;
+}
+
+fun starts(url: View, prefix: str) bool {
+    val n: usize = str_len(prefix);
+    if (url.len < n) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        var c: u8 = url.data[i];
+        if (c >= 'A' && c <= 'Z') { c = c + 32; }
+        if (c != prefix[i])       { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the scp form `host:path` that git reads as ssh: a colon before any slash
+fun scp_like(url: View) bool {
+    var i: usize = 0;
+    for (i < url.len) {
+        if (url.data[i] == '/') { ret false; }
+        if (url.data[i] == ':') { ret i > 1; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+fun refused(what: str) res[Remote, Error] {
+    ret res[Remote, Error].err{Error.unsupported{error.message(what)}};
+}
+
+# opens the remote at `url`. http and https remotes are asked for their
+# capabilities here, so a server that does not speak protocol v2 fails now.
+pub fun open(a: *A.Allocator, url: str, options: transport.Options) res[Remote, Error] {
+    val u: View  = view(url, str_len(url));
+    var i: usize = 0;
+    for (i < SCHEME_COUNT) {
+        val s: *Scheme = ?SCHEMES[i];
+        i = i + 1;
+        if (!starts(u, s.prefix)) { cnt; }
+        if (s.transport == nil)   { ret refused(s.missing); }
+        var r:      Remote            = Remote{a: a, transport: s.transport, state: nil, format: nil};
+        var o:      transport.Options = options;
+        val opened: err[Error]        = s.transport.open(a, u, ?o, ?r.state, ?r.format);
+        if (sel opened.err) { ret res[Remote, Error].err{opened.err}; }
+        ret res[Remote, Error].ok{r};
+    }
+    if (scp_like(u)) { ret refused("host:path is ssh, and ssh is not a transport here yet"); }
+    ret res[Remote, Error].err{Error.url{error.message("not a url with a scheme git reads")}};
+}
+
+pub fun close(r: *Remote) {
+    if (r.state != nil) { r.transport.close(r.state); }
+    r.state = nil;
+}
+
+# the remote's tags, each with the commit it peels to, ordered by name. the
+# list and its names are allocated from `a` and released with tags_dnit.
+pub fun tags(r: *Remote, a: *A.Allocator) res[Vector[transport.Tag], Error] {
+    var list:  Vector[transport.Tag] = vector.init[transport.Tag](a);
+    val found: err[Error]            = r.transport.tags(r.state, a, ?list);
+    if (sel found.err) {
+        transport.tags_dnit(a, ?list);
+        ret res[Vector[transport.Tag], Error].err{found.err};
+    }
+    ret res[Vector[transport.Tag], Error].ok{list};
+}
+
+# writes the tree of the commit `commit` into `dir`, made when it does not
+# exist and empty when it does, with each file's executable bit and symlinks.
+# a fetch that fails partway leaves what it wrote, for the caller to remove.
+pub fun fetch(r: *Remote, commit: *Id, dir: str) err[Error] {
+    var s:       Store;
+    val fetched: err[Error] = r.transport.fetch(r.state, commit, ?s);
+    if (sel fetched.err) { ret fetched; }
+    fin { store.close(?s); }
+    ret tree.materialise(?s, r.a, commit, dir);
+}
+
+# reads an id in the remote's format from its hex
+pub fun parse_id(r: *Remote, hex: str, out: *Id) bool {
+    ret id.parse(hex, str_len(hex), r.format.size, out);
+}
+
+#[testing]
+use git.fixture;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.format;
+#[testing]
+use std.io.writer;
+
+# opens the fixture repository `repo` over file://
+#[testing]
+fun open_fixture(a: *A.Allocator, fx: *fixture.Fixture, repo: str) res[Remote, Error] {
+    var url: [2048]u8;
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, ?url[0], 2048);
+    format.format(?w, "file://{}/{}", ?fx.dir[0], repo);
+    url[mem.len] = 0;
+    ret open(a, ?url[0], transport.options(nil));
+}
+
+# lists a fixture repository's tags and writes HEAD's tree and v1's from it
+#[testing]
+fun reads_fixture(name: str, repo: str) i32 {
+    var a: A.Allocator;
+    page.make(?a);
+    if (!fixture.have_git()) { ret 77; }
+    var fx: fixture.Fixture;
+    if (!fixture.build(?a, name, ?fx)) { ret 1; }
+    var opened: res[Remote, Error] = open_fixture(?a, ?fx, repo);
+    if (sel opened.err) { ret 2; }
+    var r: Remote = opened.ok;
+    fin { close(?r); }
+    var listed: res[Vector[transport.Tag], Error] = tags(?r, ?a);
+    if (sel listed.err) { ret 3; }
+    fin { transport.tags_dnit(?a, ?listed.ok); }
+    if (!fixture.same_tags(?a, ?fx, ?listed.ok)) { ret 4; }
+    var head: Id;
+    if (!fixture.read_id(?a, ?fx, "head", ?head)) { ret 5; }
+    var out:   [2048]u8;
+    val wrote: err[Error] = fetch(?r, ?head, fixture.path(?fx, "out", ?out[0]));
+    if (sel wrote.err)                { ret 6; }
+    if (!fixture.matches(?fx, "out")) { ret 7; }
+    var v1: Id;
+    if (!fixture.read_id(?a, ?fx, "v1", ?v1)) { ret 8; }
+    val older: err[Error] = fetch(?r, ?v1, fixture.path(?fx, "v1-out", ?out[0]));
+    if (sel older.err) { ret 9; }
+    # the tree is written once: a second fetch into a full directory is refused
+    val again: err[Error] = fetch(?r, ?head, fixture.path(?fx, "out", ?out[0]));
+    if (!sel again.err)             { ret 10; }
+    if (!sel again.err.destination) { ret 11; }
+    ret 0;
+}
+
+test file__loose_objects_and_refs {
+    ret reads_fixture("file_loose", "repo");
+}
+
+test file__packed_with_ofs_deltas_and_packed_refs {
+    ret reads_fixture("file_packed", "packed.git");
+}
+
+test file__packed_with_ref_deltas_and_loose_refs {
+    ret reads_fixture("file_refdelta", "refdelta.git");
+}
+
+# returns 0 when opening `url` is refused with an `unsupported` error and
+# `unsupported` is true, or with a `url` error and it is false
+#[testing]
+fun refused_as(url: str, unsupported: bool) bool {
+    var a: A.Allocator;
+    page.make(?a);
+    val opened: res[Remote, Error] = open(?a, url, transport.options(nil));
+    if (!sel opened.err) { ret false; }
+    if (unsupported)     { ret sel opened.err.unsupported; }
+    ret sel opened.err.url;
+}
+
+test remote__refuses_what_it_cannot_reach {
+    if (!refused_as("ssh://git@github.com/briar-systems/mach-git", true)) { ret 1; }
+    if (!refused_as("git@github.com:briar-systems/mach-git.git", true))   { ret 2; }
+    if (!refused_as("git://github.com/briar-systems/mach-git", true))     { ret 3; }
+    if (!refused_as("http://github.com/briar-systems/mach-git", true))    { ret 8; }
+    if (!refused_as("SSH://host/repo", true))                             { ret 4; }
+    if (!refused_as("github.com/briar-systems/mach-git", false))          { ret 5; }
+    if (!refused_as("file://host/repo", false))                           { ret 6; }
+    if (!refused_as("file:///no/such/repository/here", false))            { ret 7; }
+    ret 0;
+}
+
+#[testing]
+use fetch.client;
+#[testing]
+use std.print;
+#[testing]
+use std.types.option.opt;
+#[testing]
+use tls.cert.bundle;
+
+#[testing]
+val BUNDLES: [3]str = [3]str{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"};
+
+#[testing]
+val TEMPLATE: str = "https://github.com/briar-systems/mach-template";
+
+# a network test: lists mach-template's tags over https, writes the newest
+# by name, and compares the tree with what `git clone --depth 1` writes. it
+# skips when the host cannot be reached or has no system anchors.
+test remote__mach_template_over_https {
+    var a: A.Allocator;
+    page.make(?a);
+    if (!fixture.have_git()) { ret 77; }
+    var anchors: bundle.Loaded;
+    var loaded:  bool  = false;
+    var b:       usize = 0;
+    for (b < 3 && !loaded) {
+        loaded = bundle.load(?a, BUNDLES[b], ?anchors) == bundle.OK;
+        b      = b + 1;
+    }
+    if (!loaded) {
+        print.eprintln("skipped: no system trust anchors");
+        ret 77;
+    }
+    fin { bundle.release(?a, ?anchors); }
+    var opened: res[Remote, Error] = open(?a, TEMPLATE, transport.options(?anchors.bundle.store));
+    if (sel opened.err) {
+        if (sel opened.err.network) {
+            val cause: u8 = opened.err.network;
+            if (cause == client.CAUSE_ADDRESS || cause == client.CAUSE_CONNECT) {
+                print.eprintln("skipped: github.com is not reachable");
+                ret 77;
+            }
+        }
+        var line: [512]u8;
+        print.eprintln(error.describe(opened.err, ?line[0], 512));
+        ret 1;
+    }
+    var r: Remote = opened.ok;
+    fin { close(?r); }
+    var listed: res[Vector[Tag], Error] = tags(?r, ?a);
+    if (sel listed.err) { ret 2; }
+    fin { transport.tags_dnit(?a, ?listed.ok); }
+    val count: usize = vector.length[Tag](?listed.ok);
+    if (count == 0) { ret 3; }
+    val newest: opt[*Tag] = vector.get[Tag](?listed.ok, count - 1);
+    if (sel newest.none) { ret 4; }
+    val tag: *Tag = newest.some;
+    var fx:  fixture.Fixture;
+    if (!fixture.empty(?a, "https_template", ?fx)) { ret 5; }
+    var out:   [2048]u8;
+    val wrote: err[Error] = fetch(?r, ?tag.id, fixture.path(?fx, "out", ?out[0]));
+    if (sel wrote.err) {
+        var line: [512]u8;
+        print.eprintln(error.describe(wrote.err, ?line[0], 512));
+        ret 6;
+    }
+    var cmd: [4096]u8;
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
+    format.format(?w, "git -c advice.detachedHead=false clone -q --depth 1 --branch '{}' {} '{}/clone' && sh test/compare.sh '{}/clone' > '{}/expect'",
+        tag.name, TEMPLATE, ?fx.dir[0], ?fx.dir[0], ?fx.dir[0]);
+    cmd[mem.len] = 0;
+    if (!fixture.run(?cmd[0]))        { ret 7; }
+    if (!fixture.matches(?fx, "out")) { ret 8; }
+    # an id the server does not have is refused in the server's own words
+    var absent: Id;
+    if (!parse_id(?r, "0123456789abcdef0123456789abcdef01234567", ?absent)) { ret 9; }
+    val refused: err[Error] = fetch(?r, ?absent, fixture.path(?fx, "absent", ?out[0]));
+    if (!sel refused.err) { ret 10; }
+    var said: [512]u8;
+    print.eprintln(error.describe(refused.err, ?said[0], 512));
+    if (!sel refused.err.server) { ret 11; }
+    ret 0;
+}

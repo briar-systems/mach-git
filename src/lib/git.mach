@@ -1,0 +1,25 @@
+# git: a read-only git client. lists a remote's tags and writes one commit's
+# tree into a directory, over smart http protocol v2 or from a local repository.
+
+# the process entry the library's tests start from, left out of the library itself
+#[testing]
+use std.runtime;
+use std.types.string.str;
+
+fwd git.error;
+fwd git.format;
+fwd git.id;
+fwd git.object;
+fwd git.pack;
+fwd git.pkt;
+fwd git.repository;
+fwd git.store;
+fwd git.store.local;
+fwd git.store.wire;
+fwd git.transport;
+fwd git.remote;
+fwd git.transport.file;
+fwd git.transport.smart;
+fwd git.tree;
+
+pub val VERSION: str = $mach.project.version;  # the library version

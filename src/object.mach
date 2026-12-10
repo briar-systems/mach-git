@@ -1,0 +1,83 @@
+# objects: a type and its bytes, named by the hash of both
+
+use git.format;
+use git.format.Format;
+use git.id;
+use git.id.Id;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view_eq_str;
+
+# the object types, numbered as a pack numbers them
+pub def Kind: u8;
+pub val NONE:   Kind = 0;
+pub val COMMIT: Kind = 1;
+pub val TREE:   Kind = 2;
+pub val BLOB:   Kind = 3;
+pub val TAG:    Kind = 4;
+
+val NAMES: [5]str = [5]str{"", "commit", "tree", "blob", "tag"};
+
+pub fun kind_name(kind: Kind) str {
+    if (kind > TAG) { ret ""; }
+    ret NAMES[kind::usize];
+}
+
+# the kind git spells `name`, or NONE
+pub fun kind_named(name: View) Kind {
+    var k: Kind = COMMIT;
+    for (k <= TAG) {
+        if (view_eq_str(name, NAMES[k::usize])) { ret k; }
+        k = k + 1;
+    }
+    ret NONE;
+}
+
+# an object's bytes, owned by the store that read it and valid while it is open
+pub rec Object {
+    kind: Kind;
+    data: *u8;
+    len:  usize;
+}
+
+# writes `<kind> <len>\0`, the header an object's id covers, and returns its length
+# ---
+# out: holds at least 32 bytes
+pub fun header(kind: Kind, len: usize, out: *u8) usize {
+    val name: str   = kind_name(kind);
+    var n:    usize = str_len(name);
+    var i:    usize = 0;
+    for (i < n) {
+        out[i] = name[i];
+        i      = i + 1;
+    }
+    out[n] = ' ';
+    n      = n + 1;
+    var digits: [20]u8;
+    var count:  usize = 0;
+    var v:      usize = len;
+    for {
+        digits[count] = '0' + (v % 10)::u8;
+        count         = count + 1;
+        v             = v / 10;
+        if (v == 0) { brk; }
+    }
+    for (count > 0) {
+        count  = count - 1;
+        out[n] = digits[count];
+        n      = n + 1;
+    }
+    out[n] = 0;
+    ret n + 1;
+}
+
+# the id of an object of `kind` holding `data`
+pub fun id_of(f: *Format, kind: Kind, data: *u8, len: usize) Id {
+    var head:   [32]u8;
+    val n:      usize = header(kind, len, ?head[0]);
+    var digest: [format.MAX_SIZE]u8;
+    f.hash(?head[0], n, data, len, ?digest[0]);
+    ret id.of(?digest[0], f.size);
+}

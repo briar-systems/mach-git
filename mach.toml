@@ -38,10 +38,13 @@ sys  = "windows"
 env  = "msvc"
 abi  = "win64"
 
+# the library, and the only artifact `mach build .` selects
 [artifact.git]
-kind = "bin"
-entry = "bin/main.mach"
-out = "{project.work}/bin/git{artifact.suffix}"
+kind = "static"
+default = true
+export = true
+entry = "lib/git.mach"
+out = "{project.work}/lib/libgit{artifact.suffix}"
 targets = ["*"]
 
 [profile.debug]
@@ -57,4 +60,20 @@ simd = "scalarize"
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^10.5.0"
+version = "^10.7.0"
+
+[dep.deflate]
+git = "https://github.com/briar-systems/mach-deflate"
+version = "^0.1.2"
+
+[dep.fetch]
+git = "https://github.com/briar-systems/mach-fetch"
+version = "^0.1.0"
+
+[dep.pki]
+git = "https://github.com/briar-systems/mach-pki"
+version = "^0.5.0"
+
+[dep.tls]
+git = "https://github.com/briar-systems/mach-tls"
+version = "^0.18.0"

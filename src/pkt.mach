@@ -1,0 +1,170 @@
+# pkt-lines: git's framing, a four-digit hex length and then the payload
+
+use git.error;
+use git.error.Error;
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view;
+
+pub def Kind: u8;
+pub val DATA:  Kind = 0;
+pub val FLUSH: Kind = 1;
+pub val DELIM: Kind = 2;
+# `0002`, which ends a response in a stateless connection
+pub val END: Kind = 3;
+
+# the largest payload a pkt-line carries
+pub val MAX_PAYLOAD: usize = 65516;
+
+pub rec Line {
+    kind: Kind;
+    data: View;
+}
+
+pub rec Reader {
+    data: *u8;
+    len:  usize;
+    at:   usize;
+}
+
+pub fun reader(data: *u8, len: usize) Reader {
+    ret Reader{data: data, len: len, at: 0};
+}
+
+fun protocol(what: str) err[Error] {
+    ret err[Error].err{Error.protocol{error.message(what)}};
+}
+
+fun hex_digit(c: u8) i32 {
+    if (c >= '0' && c <= '9') { ret (c - '0')::i32; }
+    if (c >= 'a' && c <= 'f') { ret (c - 'a' + 10)::i32; }
+    if (c >= 'A' && c <= 'F') { ret (c - 'A' + 10)::i32; }
+    ret -1;
+}
+
+# reads the next line, false at the end of the input. an `ERR` line is the
+# server's error and fails the read with its message.
+pub fun next(r: *Reader, out: *Line, failed: *err[Error]) bool {
+    @failed = err[Error].ok{};
+    if (r.at >= r.len) { ret false; }
+    if (r.len - r.at < 4) {
+        @failed = protocol("pkt-line cut short");
+        ret false;
+    }
+    var n: i32   = 0;
+    var i: usize = 0;
+    for (i < 4) {
+        val d: i32 = hex_digit(r.data[r.at + i]);
+        if (d < 0) {
+            @failed = protocol("pkt-line length is not hex");
+            ret false;
+        }
+        n = (n << 4) | d;
+        i = i + 1;
+    }
+    r.at = r.at + 4;
+    if (n < 4) {
+        if (n == 0) { out.kind = FLUSH; }
+        or (n == 1) { out.kind = DELIM; }
+        or (n == 2) { out.kind = END; }
+        or {
+            @failed = protocol("pkt-line length");
+            ret false;
+        }
+        out.data = view(nil, 0);
+        ret true;
+    }
+    val size: usize = n::usize - 4;
+    if (size > r.len - r.at) {
+        @failed = protocol("pkt-line cut short");
+        ret false;
+    }
+    out.kind = DATA;
+    out.data = view(?r.data[r.at], size);
+    r.at     = r.at + size;
+    if (size >= 4 && out.data.data[0] == 'E' && out.data.data[1] == 'R' && out.data.data[2] == 'R' && out.data.data[3] == ' ') {
+        @failed = err[Error].err{Error.server{error.message_with("", text(view(?out.data.data[4], size - 4)))}};
+        ret false;
+    }
+    ret true;
+}
+
+# a payload without the newline that ends a text line
+pub fun text(v: View) View {
+    if (v.len > 0 && v.data[v.len - 1] == '\n') { ret view(v.data, v.len - 1); }
+    ret v;
+}
+
+# whether `v` is `s` exactly
+pub fun is(v: View, s: str) bool {
+    val n: usize = str_len(s);
+    if (v.len != n) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (v.data[i] != s[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether `v` starts with `s`, and the rest after it in `rest`
+pub fun after(v: View, s: str, rest: *View) bool {
+    val n: usize = str_len(s);
+    if (v.len < n) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (v.data[i] != s[i]) { ret false; }
+        i = i + 1;
+    }
+    @rest = view(?v.data[n], v.len - n);
+    ret true;
+}
+
+val DIGITS: [16]u8 = "0123456789abcdef";
+
+fun push_all(out: *Vector[u8], p: *u8, n: usize) err[Error] {
+    var i: usize = 0;
+    for (i < n) {
+        val pushed: res[usize, A.Error] = vector.push[u8](out, p[i]);
+        if (sel pushed.err) { ret err[Error].err{Error.alloc{pushed.err}}; }
+        i = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+# appends `first` and `second`, then a newline, as one pkt-line
+pub fun write(out: *Vector[u8], first: str, second: View) err[Error] {
+    val n: usize = 4 + str_len(first) + second.len + 1;
+    if (n - 4 > MAX_PAYLOAD) { ret protocol("pkt-line too long to send"); }
+    var head:       [4]u8      = [4]u8{DIGITS[(n >> 12) & 15], DIGITS[(n >> 8) & 15], DIGITS[(n >> 4) & 15], DIGITS[n & 15]};
+    val wrote_head: err[Error] = push_all(out, ?head[0], 4);
+    if (sel wrote_head.err) { ret wrote_head; }
+    val wrote_first: err[Error] = push_all(out, first, str_len(first));
+    if (sel wrote_first.err) { ret wrote_first; }
+    val wrote_second: err[Error] = push_all(out, second.data, second.len);
+    if (sel wrote_second.err) { ret wrote_second; }
+    var nl: u8 = '\n';
+    ret push_all(out, ?nl, 1);
+}
+
+pub fun write_text(out: *Vector[u8], line: str) err[Error] {
+    ret write(out, line, view(nil, 0));
+}
+
+pub fun flush(out: *Vector[u8]) err[Error] {
+    ret push_all(out, "0000", 4);
+}
+
+pub fun delim(out: *Vector[u8]) err[Error] {
+    ret push_all(out, "0001", 4);
+}

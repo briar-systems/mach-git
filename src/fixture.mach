@@ -1,0 +1,129 @@
+# fixture repositories for the tests, built by test/fixture.sh with the git cli
+#
+# each test builds its own under out/fixture/<name>, since tests run at once.
+
+use git.id;
+use git.id.Id;
+use git.transport.Tag;
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.format;
+use std.io.writer;
+use std.memory;
+use std.process.env;
+use std.process.exec;
+use system_os: std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.OwnedString;
+use std.types.string.owned_dnit;
+use std.types.string.str;
+
+# a fixture's directory, absolute, nul-terminated
+pub rec Fixture {
+    dir: [1024]u8;
+}
+
+# runs `command` through the shell, true when it exits 0
+pub fun run(command: str) bool {
+    val ran: res[exec.ExitStatus, exec.Error] = exec.run_shell(command, nil, system_os.Environment.inherit{});
+    if (sel ran.err) { ret false; }
+    ret exec.exited(ran.ok) && exec.code(ran.ok) == 0;
+}
+
+# whether a git cli is on the path, without which no fixture is built
+pub fun have_git() bool {
+    ret run("git --version > /dev/null 2>&1");
+}
+
+# builds the fixture `name`
+pub fun build(a: *A.Allocator, name: str, out: *Fixture) bool {
+    ret make(a, name, true, out);
+}
+
+# an empty directory for the test `name`, with no repositories in it
+pub fun empty(a: *A.Allocator, name: str, out: *Fixture) bool {
+    ret make(a, name, false, out);
+}
+
+fun make(a: *A.Allocator, name: str, repos: bool, out: *Fixture) bool {
+    val cwd: res[OwnedString, env.EnvError] = env.current_dir(a);
+    if (sel cwd.err) { ret false; }
+    var here: OwnedString = cwd.ok;
+    fin { owned_dnit(?here); }
+    var mem:   writer.Memory;
+    var w:     writer.Writer                  = writer.memory(?mem, ?out.dir[0], 1024);
+    val wrote: res[usize, format.FormatError] = format.format(?w, "{}/out/fixture/{}", here.data, name);
+    if (sel wrote.err) { ret false; }
+    out.dir[mem.len] = 0;
+    var cmd:  [2048]u8;
+    var cmem: writer.Memory;
+    var cw:   writer.Writer = writer.memory(?cmem, ?cmd[0], 2048);
+    var made: res[usize, format.FormatError];
+    if (repos)        { made = format.format(?cw, "sh test/fixture.sh '{}' > /dev/null 2>&1", ?out.dir[0]); }
+    or                { made = format.format(?cw, "rm -rf '{}' && mkdir -p '{}'", ?out.dir[0], ?out.dir[0]); }
+    if (sel made.err) { ret false; }
+    cmd[cmem.len] = 0;
+    ret run(?cmd[0]);
+}
+
+# `<fixture>/<rest>` into `out`, which holds 2048 bytes
+pub fun path(f: *Fixture, rest: str, out: *u8) str {
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, out, 2048);
+    format.format(?w, "{}/{}", ?f.dir[0], rest);
+    out[mem.len] = 0;
+    ret out;
+}
+
+# whether `dir` under the fixture lists as `expect` does
+pub fun matches(f: *Fixture, dir: str) bool {
+    var cmd: [4096]u8;
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
+    format.format(?w, "sh test/compare.sh '{}/{}' > '{}/{}.list' && cmp -s '{}/expect' '{}/{}.list'",
+        ?f.dir[0], dir, ?f.dir[0], dir, ?f.dir[0], ?f.dir[0], dir);
+    cmd[mem.len] = 0;
+    ret run(?cmd[0]);
+}
+
+# the id in the fixture file `name`, a line of hex
+pub fun read_id(a: *A.Allocator, f: *Fixture, name: str, out: *Id) bool {
+    var buf:  [2048]u8;
+    val p:    str                         = path(f, name, ?buf[0]);
+    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(a, p);
+    if (sel text.err) { ret false; }
+    fin { vector.dnit[u8](?text.ok); }
+    if (vector.length[u8](?text.ok) < 40) { ret false; }
+    ret id.parse(vector.items[u8](?text.ok).data, 40, 20, out);
+}
+
+# whether a tag list is the one in the fixture's `tags` file
+pub fun same_tags(a: *A.Allocator, f: *Fixture, tags: *Vector[Tag]) bool {
+    var buf:  [2048]u8;
+    val p:    str                         = path(f, "tags", ?buf[0]);
+    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(a, p);
+    if (sel text.err) { ret false; }
+    fin { vector.dnit[u8](?text.ok); }
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory_growing(?mem, a);
+    fin { writer.memory_dnit(?mem); }
+    var i: usize = 0;
+    for (i < vector.length[Tag](tags)) {
+        val t: opt[*Tag] = vector.get[Tag](tags, i);
+        if (sel t.some) {
+            var hex: [id.HEX_CAPACITY]u8;
+            id.hex(?t.some.id, ?hex[0]);
+            format.format(?w, "{} {}\n", t.some.name, ?hex[0]);
+        }
+        i = i + 1;
+    }
+    val n: usize = vector.length[u8](?text.ok);
+    ret mem.len == n && memory.equal[u8](mem.buf, vector.items[u8](?text.ok).data, n);
+}
