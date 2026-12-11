@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
+### Changed
+
+- **Breaking:** `transport.Options.authorization` is a `View` instead of a `crypto.contracts.SecretBytes`. A `SecretBytes` welded `Options`, and through `Transport.open` every `Transport` and `Remote`, so a consumer could not keep a remote behind an untyped `ptr`. The value is still copied at open and sent as a field marked sensitive, only to the remote's own host. mach-git no longer depends on mach-crypto directly (#13).
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

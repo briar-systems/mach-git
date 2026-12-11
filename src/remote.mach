@@ -402,8 +402,6 @@ test remote__refuses_what_it_cannot_reach {
 }
 
 #[testing]
-use crypto.contracts;
-#[testing]
 use fetch.client;
 #[testing]
 use std.print;
@@ -527,14 +525,13 @@ test remote__authorization_reaches_the_server {
     var anchors: bundle.Loaded;
     if (!system_anchors(?a, ?anchors)) { ret 77; }
     fin { bundle.release(?a, ?anchors); }
-    var long: [4097]^u8;
+    var long: [4097]u8;
     var o:    transport.Options = transport.options(?anchors.bundle.store);
-    o.authorization = contracts.SecretBytes{data: ?long[0], len: 4097};
+    o.authorization = view(?long[0], 4097);
     val oversized: res[Remote, Error] = open(?a, TEMPLATE, o);
     if (!sel oversized.err)     { ret 1; }
     if (!sel oversized.err.url) { ret 1; }
-    var bogus: [_]^u8 = [_]^u8{'B', 'e', 'a', 'r', 'e', 'r', ' ', 'n', 'o', 'p', 'e'};
-    o.authorization = contracts.SecretBytes{data: ?bogus[0], len: 11};
+    o.authorization = view("Bearer nope", 11);
     var opened: res[Remote, Error] = open(?a, TEMPLATE, o);
     if (sel opened.ok) {
         close(?opened.ok);
