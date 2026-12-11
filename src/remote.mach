@@ -402,6 +402,8 @@ test remote__refuses_what_it_cannot_reach {
 }
 
 #[testing]
+use crypto.contracts;
+#[testing]
 use fetch.client;
 #[testing]
 use std.print;
@@ -416,6 +418,28 @@ val BUNDLES: [3]str = [3]str{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls
 #[testing]
 val TEMPLATE: str = "https://github.com/briar-systems/mach-template";
 
+#[testing]
+fun system_anchors(a: *A.Allocator, anchors: *bundle.Loaded) bool {
+    var b: usize = 0;
+    for (b < 3) {
+        if (bundle.load(a, BUNDLES[b], anchors) == bundle.OK) { ret true; }
+        b = b + 1;
+    }
+    print.eprintln("skipped: no system trust anchors");
+    ret false;
+}
+
+#[testing]
+fun unreachable(e: Error) bool {
+    if (!sel e.network) { ret false; }
+    val cause: u8 = e.network;
+    if (cause == client.CAUSE_ADDRESS || cause == client.CAUSE_CONNECT) {
+        print.eprintln("skipped: github.com is not reachable");
+        ret true;
+    }
+    ret false;
+}
+
 # a network test: lists mach-template's tags over https, writes the newest
 # by name, and compares the tree with what `git clone --depth 1` writes. it
 # skips when the host cannot be reached or has no system anchors.
@@ -424,26 +448,11 @@ test remote__mach_template_over_https {
     page.make(?a);
     if (!fixture.have_git()) { ret 77; }
     var anchors: bundle.Loaded;
-    var loaded:  bool  = false;
-    var b:       usize = 0;
-    for (b < 3 && !loaded) {
-        loaded = bundle.load(?a, BUNDLES[b], ?anchors) == bundle.OK;
-        b      = b + 1;
-    }
-    if (!loaded) {
-        print.eprintln("skipped: no system trust anchors");
-        ret 77;
-    }
+    if (!system_anchors(?a, ?anchors)) { ret 77; }
     fin { bundle.release(?a, ?anchors); }
     var opened: res[Remote, Error] = open(?a, TEMPLATE, transport.options(?anchors.bundle.store));
     if (sel opened.err) {
-        if (sel opened.err.network) {
-            val cause: u8 = opened.err.network;
-            if (cause == client.CAUSE_ADDRESS || cause == client.CAUSE_CONNECT) {
-                print.eprintln("skipped: github.com is not reachable");
-                ret 77;
-            }
-        }
+        if (unreachable(opened.err)) { ret 77; }
         var line: [512]u8;
         print.eprintln(error.describe(opened.err, ?line[0], 512));
         ret 1;
@@ -507,4 +516,35 @@ test remote__mach_template_over_https {
     print.eprintln(error.describe(refused.err, ?said[0], 512));
     if (!sel refused.err.server) { ret 11; }
     ret 0;
+}
+
+# a network test: github refuses a credential it did not issue, even for a
+# public repository, so a 401 shows the authorization reached the server.
+# one longer than the transport carries is refused before any request
+test remote__authorization_reaches_the_server {
+    var a: A.Allocator;
+    page.make(?a);
+    var anchors: bundle.Loaded;
+    if (!system_anchors(?a, ?anchors)) { ret 77; }
+    fin { bundle.release(?a, ?anchors); }
+    var long: [4097]^u8;
+    var o:    transport.Options = transport.options(?anchors.bundle.store);
+    o.authorization = contracts.SecretBytes{data: ?long[0], len: 4097};
+    val oversized: res[Remote, Error] = open(?a, TEMPLATE, o);
+    if (!sel oversized.err)     { ret 1; }
+    if (!sel oversized.err.url) { ret 1; }
+    var bogus: [_]^u8 = [_]^u8{'B', 'e', 'a', 'r', 'e', 'r', ' ', 'n', 'o', 'p', 'e'};
+    o.authorization = contracts.SecretBytes{data: ?bogus[0], len: 11};
+    var opened: res[Remote, Error] = open(?a, TEMPLATE, o);
+    if (sel opened.ok) {
+        close(?opened.ok);
+        ret 2;
+    }
+    if (unreachable(opened.err)) { ret 77; }
+    if (sel opened.err.status) {
+        if (opened.err.status == 401) { ret 0; }
+    }
+    var line: [512]u8;
+    print.eprintln(error.describe(opened.err, ?line[0], 512));
+    ret 3;
 }
