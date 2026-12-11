@@ -6,7 +6,6 @@
 # local repository are the members today. a later one (ssh, an archive served
 # over http) fills the same functions and a row in remote's scheme table.
 
-use crypto.contracts;
 use git.error.Error;
 use git.format.Format;
 use git.id.Id;
@@ -23,6 +22,7 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_compare;
 use std.types.view.View;
+use std.types.view.view;
 
 # ---
 # trust:              the anchors an https server is verified against; nil
@@ -31,13 +31,14 @@ use std.types.view.View;
 # max_response_bytes: the largest response accepted, a fetched pack included
 # authorization:      the whole `Authorization` value every https request
 #                     carries, such as `Basic <base64>`, empty for none. it is
-#                     read while the remote opens, and only the remote's own
-#                     host ever receives it, since no redirect is followed
+#                     copied while the remote opens and sent as a sensitive
+#                     field, and only the remote's own host ever receives it,
+#                     since no redirect is followed
 pub rec Options {
     trust:              *cert.TrustStore;
     timeout_ns:         u64;
     max_response_bytes: usize;
-    authorization:      contracts.SecretBytes;
+    authorization:      View;
 }
 
 pub val DEFAULT_TIMEOUT_NS:         u64   = 300000000000;
@@ -46,7 +47,7 @@ pub val DEFAULT_MAX_RESPONSE_BYTES: usize = 268435456;
 # the defaults, verifying https against `trust`
 pub fun options(trust: *cert.TrustStore) Options {
     ret Options{trust: trust, timeout_ns: DEFAULT_TIMEOUT_NS, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-        authorization: contracts.SecretBytes{data: nil, len: 0}};
+        authorization: view(nil, 0)};
 }
 
 # one ref: its name after the prefix it was listed under, and what it peels to
