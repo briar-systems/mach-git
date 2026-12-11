@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- `transport.Options` carries an optional `authorization`, the whole `Authorization` value as a `crypto.contracts.SecretBytes`, so an https remote can be a private repository. The smart transport sends it as a sensitive header on the `info/refs` request and the `git-upload-pack` POST. It is read once while the remote opens and declassified only into the header, never kept in the transport's state, and since mach-fetch follows no redirect only the remote's own host receives it. A value longer than 4096 bytes is refused before any request (#11).
+
+### Changed
+
+- Requires mach-crypto `^0.30.1` directly, for `SecretBytes`.
+
 ## [0.2.2] - 2026-12-10
 
 ### Changed
