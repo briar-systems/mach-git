@@ -59,12 +59,14 @@ rec Smart {
     trust:              *cert.TrustStore;
     timeout_ns:         u64;
     max_response_bytes: usize;
-    loop:               client.Loop;
-    exchange:           client.Exchange;
-    request:            *u8;
-    response:           *u8;
-    items:              [FIELD_COUNT]field.Field;
-    headers:            [5]field.Field;
+    # the loop requests run on: `own` when the options named none
+    loop:     *client.Loop;
+    own:      client.Loop;
+    exchange: client.Exchange;
+    request:  *u8;
+    response: *u8;
+    items:    [FIELD_COUNT]field.Field;
+    headers:  [5]field.Field;
     # the authorization header, its value copied into `authorization` at open
     authorized:    bool;
     credential:    field.Field;
@@ -86,13 +88,18 @@ fun protocol(what: str) err[Error] {
 }
 
 fun release(s: *Smart) {
-    if (s.exchange_open) {
-        client.finish(?s.exchange);
-        client.destroy_exchange(?s.exchange);
+    if (s.exchange_open && !client.destroy_exchange(?s.exchange) && !s.loop_open) {
+        # a shared loop outlives this remote, so a connection still writing
+        # into its buffers is waited out before they are freed
+        var waits: usize = 0;
+        for (!client.destroy_exchange(?s.exchange) && waits < 1000) {
+            client.turn(s.loop, 10);
+            waits = waits + 1;
+        }
     }
     if (s.loop_open) {
         var tries: usize = 0;
-        for (client.close_loop(?s.loop) == client.PENDING && tries < 1000) { tries = tries + 1; }
+        for (client.close_loop(?s.own) == client.PENDING && tries < 1000) { tries = tries + 1; }
     }
     memory.raw_zero((?s.authorization[0])::ptr, AUTHORIZATION_BYTES);
     if (s.response != nil)   { A.deallocate[u8](?s.pages, s.response, s.max_response_bytes); }
@@ -132,9 +139,16 @@ fun exchange(s: *Smart, kind: method.Kind, url: str, body: View, out: *View) err
     r.timeout_ns         = s.timeout_ns;
     r.max_response_bytes = s.max_response_bytes;
     r.replay_safe        = true;
-    val status: client.Status = client.fetch(?s.loop, ?s.exchange, r);
-    if (status != client.OK) { ret err[Error].err{Error.network{client.cause(?s.exchange)}}; }
+    val status: client.Status = client.fetch(s.loop, ?s.exchange, r);
+    if (status != client.OK) {
+        val cause: client.Cause = client.cause(?s.exchange);
+        client.finish(?s.exchange);
+        ret err[Error].err{Error.network{cause}};
+    }
+    # the connection goes back to the loop's client for the next request of
+    # any remote, and the body stays in this remote's response buffer
     val answer: client.Response = client.response(?s.exchange);
+    client.finish(?s.exchange);
     if (answer.status != 200) { ret err[Error].err{Error.status{answer.status}}; }
     @out = answer.body;
     ret err[Error].ok{};
@@ -218,6 +232,7 @@ fun open(a: *A.Allocator, url: View, options: *Options, state: *ptr, f: **Format
     s.trust              = options.trust;
     s.timeout_ns         = options.timeout_ns;
     s.max_response_bytes = options.max_response_bytes;
+    s.loop               = options.loop;
     s.format             = ?format.SHA1;
     page.make(?s.pages);
     val opened: err[Error] = start(s, url, options.authorization);
@@ -248,9 +263,12 @@ fun start(s: *Smart, url: View, authorization: View) err[Error] {
     val response: res[*u8, A.Error] = A.allocate[u8](?s.pages, s.max_response_bytes);
     if (sel response.err) { ret err[Error].err{Error.alloc{response.err}}; }
     s.response = response.ok;
-    # a loop that will not open is this process's runtime, not the network
-    if (!client.open_loop(?s.loop, s.trust)) { ret err[Error].err{Error.io{io_error.make(io_error.OTHER, io_error.OP_OPEN)}}; }
-    s.loop_open = true;
+    if (s.loop == nil) {
+        # a loop that will not open is this process's runtime, not the network
+        if (!client.open_loop(?s.own, s.trust)) { ret err[Error].err{Error.io{io_error.make(io_error.OTHER, io_error.OP_OPEN)}}; }
+        s.loop      = ?s.own;
+        s.loop_open = true;
+    }
     if (!client.make_exchange(?s.exchange, s.request, REQUEST_BYTES, s.response, s.max_response_bytes,
         ?s.items[0], FIELD_COUNT, field.limits(FIELD_COUNT, 16384, 128, 8192))) {
         ret err[Error].err{Error.io{io_error.make(io_error.INVALID, io_error.OP_OPEN)}};
