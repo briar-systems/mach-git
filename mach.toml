@@ -38,6 +38,11 @@ sys  = "windows"
 env  = "msvc"
 abi  = "win64"
 
+[target.windows-aarch64]
+arch = "aarch64"
+sys  = "windows"
+abi  = "aapcs64win"
+
 # the library, and the only artifact `mach build .` selects
 [artifact.git]
 kind = "static"
