@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `transport.Options.loop` names a fetch loop that every https remote given it runs on, so remotes to one host share one kept connection and one TLS session. fetch draws a process's TLS sessions from a table of 16, and a remote with its own loop holds one for as long as it is open, so a consumer holding more than 16 remotes open had the 17th refused. `remote.loop_open` and `remote.loop_close` open and close a loop to share, and `remote.Loop` is its type. nil, the default, opens a loop for the remote alone, as before (#16).
+
+### Changed
+
+- A request finishes its exchange once its response is read, so its connection goes back to the loop's client for the next request of any remote. The body stays in the remote's own response buffer until its next request (#16).
+
 ## [0.4.1] - 2026-12-11
 
 ### Changed

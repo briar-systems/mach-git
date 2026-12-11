@@ -42,7 +42,10 @@ use std.types.string.str_len;
 use std.types.view.View;
 use std.types.view.view;
 
+fwd transport.Loop;
 fwd transport.Options;
+fwd transport.loop_close;
+fwd transport.loop_open;
 fwd transport.Ref;
 fwd transport.options;
 fwd transport.refs_dnit;
