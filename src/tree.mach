@@ -138,6 +138,46 @@ pub fun commit_tree(commit: Object, f: *Format, out: *Id) err[Error] {
     ret err[Error].ok{};
 }
 
+# when a commit was made: its committer time, in seconds since the unix epoch
+pub fun commit_time(commit: Object, out: *i64) err[Error] {
+    var at: usize = 0;
+    for (at < commit.len) {
+        var end: usize = at;
+        for (end < commit.len && commit.data[end] != '\n') { end = end + 1; }
+        # the header ends at the first empty line, before the message
+        if (end == at)                                               { brk; }
+        if (end - at > 10 && starts(?commit.data[at], "committer ")) { ret seconds(?commit.data[at], end - at, out); }
+        at = end + 1;
+    }
+    ret err[Error].err{Error.corrupt{error.message("commit has no committer line")}};
+}
+
+fun starts(p: *u8, lead: str) bool {
+    var i: usize = 0;
+    for (lead[i] != 0) {
+        if (p[i] != lead[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the seconds of a `committer <name> <email> <seconds> <zone>` line, the field after the email
+fun seconds(line: *u8, len: usize, out: *i64) err[Error] {
+    var at: usize = len;
+    for (at > 0 && line[at - 1] != '>') { at = at - 1; }
+    for (at < len && line[at] == ' ') { at = at + 1; }
+    var n:      i64   = 0;
+    var digits: usize = 0;
+    for (at < len && line[at] >= '0' && line[at] <= '9' && digits < 18) {
+        n      = n * 10 + (line[at] - '0')::i64;
+        digits = digits + 1;
+        at     = at + 1;
+    }
+    if (digits == 0) { ret err[Error].err{Error.corrupt{error.message("commit's committer line has no time")}}; }
+    @out = n;
+    ret err[Error].ok{};
+}
+
 rec Writer {
     store: *Store;
     a:     *A.Allocator;

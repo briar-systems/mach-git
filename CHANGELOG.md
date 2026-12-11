@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `remote.files` sets `time` on every read, its commit's committer time in seconds since the Unix epoch, from the commit object it already reads. `tree.commit_time` parses it (#22).
+
 ## [0.5.1] - 2026-12-11
 
 ### Added

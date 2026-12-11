@@ -163,23 +163,26 @@ pub fun tags(r: *Remote, a: *A.Allocator) res[Vector[Ref], Error] {
 # found:  whether a regular file is there
 # data:   its bytes when found, allocated from the allocator files was given
 # len:    their length
+# time:   the commit's committer time, in seconds since the unix epoch
 pub rec FileRead {
     commit: Id;
     path:   str;
     found:  bool;
     data:   *u8;
     len:    usize;
+    time:   i64;
 }
 
 # reads `count` files, each at its own commit, in two fetches whatever the
 # count: the commits and their trees without blobs, then the blobs the paths
-# name. nothing else of a tree is fetched.
+# name. nothing else of a tree is fetched. each read also gets its commit's time.
 pub fun files(r: *Remote, a: *A.Allocator, reads: *FileRead, count: usize) err[Error] {
     var i: usize = 0;
     for (i < count) {
         reads[i].found = false;
         reads[i].data  = nil;
         reads[i].len   = 0;
+        reads[i].time  = 0;
         i              = i + 1;
     }
     if (count == 0) { ret err[Error].ok{}; }
@@ -244,6 +247,8 @@ fun locate(r: *Remote, reads: *FileRead, count: usize, commits: *Vector[Id], blo
         var root:   Id;
         val parsed: err[Error] = tree.commit_tree(c, s.format, ?root);
         if (sel parsed.err) { ret parsed; }
+        val timed: err[Error] = tree.commit_time(c, ?reads[at].time);
+        if (sel timed.err) { ret timed; }
         var blob:     Id;
         var found:    bool       = false;
         val found_at: err[Error] = tree.file_at(?s, ?root, view(reads[at].path, str_len(reads[at].path)), ?blob, ?found);
@@ -365,6 +370,12 @@ fun reads_files(a: *A.Allocator, fx: *fixture.Fixture, r: *Remote, head: Id, v1:
     if (!reads[1].found || !fixture.same_bytes(a, fx, "v1-big.txt", reads[1].data, reads[1].len))                { ret 3; }
     if (!reads[2].found || !fixture.same_bytes(a, fx, "repo/src/deep/er/copy.txt", reads[2].data, reads[2].len)) { ret 4; }
     if (reads[3].found || reads[4].found || reads[5].found)                                                      { ret 5; }
+    # the fixture commits at 2026-01-01T00:00:00Z, and a read whose path is absent still has its time
+    var i: usize = 0;
+    for (i < 6) {
+        if (reads[i].time != 1767225600) { ret 6; }
+        i = i + 1;
+    }
     ret 0;
 }
 
