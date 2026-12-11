@@ -1,1 +1,4 @@
 /out/
+
+# dependencies, which `mach dep pull` realizes from the pins in mach.toml
+/dep/
