@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The compiler range is `mach = "^8"`, and the dependencies are pinned in `mach.toml` with `pin`, which mach 8 reads, in place of gitlinks and `.gitmodules`, which it does not. `dep/` is no longer committed. mach 7 skips a release whose range excludes it, so 7.x users keep 0.5.0 (briar-systems/mach#5311).
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
