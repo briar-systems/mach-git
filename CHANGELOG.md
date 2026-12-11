@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dependencies move to the releases that admit only mach 8: std 10.9.0, tls 0.19.2, whose trust store holds the whole Windows ROOT store, http 0.26.2, pki 0.5.2, fetch 0.1.4, crypto 0.30.3, deflate 0.1.4 and encoding 0.1.2.
+
+### Changed
+
 - The compiler range is `mach = "^8"`, and the dependencies are pinned in `mach.toml` with `pin`, which mach 8 reads, in place of gitlinks and `.gitmodules`, which it does not. `dep/` is no longer committed. mach 7 skips a release whose range excludes it, so 7.x users keep 0.5.0 (briar-systems/mach#5311).
 
 ## [0.5.0] - 2026-12-11
