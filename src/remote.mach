@@ -1,13 +1,15 @@
-# a remote repository: open one from a url, list its refs, read files at a
-# commit, fetch one commit's tree
+# a remote repository: open one from a url, list its refs, resolve its HEAD,
+# read files at a commit, fetch one commit's tree
 #
 #     var r: res[remote.Remote, error.Error] = remote.open(?a, url, remote.options(?trust));
+#     var head: res[remote.Ref, error.Error] = remote.head(?r.ok, ?a);
 #     var tags: res[Vector[remote.Ref], error.Error] = remote.tags(?r.ok, ?a);
 #     var heads: res[Vector[remote.Ref], error.Error] = remote.refs(?r.ok, ?a, "refs/heads/");
 #     var read: remote.FileRead = remote.FileRead{commit: tag.id, path: "mach.toml"};
 #     val got: err[error.Error] = remote.files(?r.ok, ?a, ?read, 1);
 #     val wrote: err[error.Error] = remote.fetch(?r.ok, ?tag.id, "dep/std");
 #     remote.files_dnit(?a, ?read, 1);
+#     remote.ref_dnit(?a, ?head.ok);
 #     remote.close(?r.ok);
 #
 # the url's scheme picks the transport from SCHEMES. a scheme with no member
@@ -48,6 +50,7 @@ fwd transport.loop_close;
 fwd transport.loop_open;
 fwd transport.Ref;
 fwd transport.options;
+fwd transport.ref_dnit;
 fwd transport.refs_dnit;
 
 # a url prefix and the transport that reads it, or why none does
@@ -149,6 +152,18 @@ pub fun refs(r: *Remote, a: *A.Allocator, prefix: str) res[Vector[Ref], Error] {
         ret res[Vector[Ref], Error].err{found.err};
     }
     ret res[Vector[Ref], Error].ok{list};
+}
+
+# the remote's HEAD: the full name of the branch it points to, such as
+# `refs/heads/main`, with the commit it peels to, which is the remote's default
+# branch. the name is allocated from `a` and released with ref_dnit. a
+# detached HEAD is named `HEAD`. an unborn HEAD, as in an empty repository,
+# is `Error.unborn` naming its branch, or empty when the remote does not say.
+pub fun head(r: *Remote, a: *A.Allocator) res[Ref, Error] {
+    var out:   Ref        = Ref{name: nil};
+    val found: err[Error] = r.transport.head(r.state, a, ?out);
+    if (sel found.err) { ret res[Ref, Error].err{found.err}; }
+    ret res[Ref, Error].ok{out};
 }
 
 # the remote's tags, as refs under refs/tags/
@@ -295,6 +310,8 @@ pub fun parse_id(r: *Remote, hex: str, out: *Id) bool {
 #[testing]
 use git.fixture;
 #[testing]
+use git.repository;
+#[testing]
 use std.allocator.page;
 #[testing]
 use std.format;
@@ -332,6 +349,7 @@ fun reads_fixture(name: str, repo: str) i32 {
     if (sel heads.err) { ret 12; }
     fin { transport.refs_dnit(?a, ?heads.ok); }
     if (!fixture.same_refs(?a, ?fx, "heads", ?heads.ok)) { ret 13; }
+    if (!same_head(?a, ?fx, ?r, repo))                   { ret 14; }
     var head: Id;
     if (!fixture.read_id(?a, ?fx, "head", ?head)) { ret 5; }
     var out:   [2048]u8;
@@ -349,6 +367,26 @@ fun reads_fixture(name: str, repo: str) i32 {
     if (!sel again.err)             { ret 10; }
     if (!sel again.err.destination) { ret 11; }
     ret 0;
+}
+
+# whether the remote's head is the one in the fixture file `<repo>.head`
+#[testing]
+fun same_head(a: *A.Allocator, fx: *fixture.Fixture, r: *Remote, repo: str) bool {
+    var got: res[Ref, Error] = head(r, a);
+    if (sel got.err) { ret false; }
+    fin { transport.ref_dnit(a, ?got.ok); }
+    var hex: [id.HEX_CAPACITY]u8;
+    id.hex(?got.ok.id, ?hex[0]);
+    var line: [1024]u8;
+    var mem:  writer.Memory;
+    var w:    writer.Writer = writer.memory(?mem, ?line[0], 1024);
+    format.format(?w, "{} {}\n", got.ok.name, ?hex[0]);
+    var name: [1024]u8;
+    var nmem: writer.Memory;
+    var nw:   writer.Writer = writer.memory(?nmem, ?name[0], 1024);
+    format.format(?nw, "{}.head", repo);
+    name[nmem.len] = 0;
+    ret fixture.same_bytes(a, fx, ?name[0], ?line[0], mem.len);
 }
 
 # reads files at two commits in one call: present, nested, absent, a
@@ -389,6 +427,32 @@ test file__packed_with_ofs_deltas_and_packed_refs {
 
 test file__packed_with_ref_deltas_and_loose_refs {
     ret reads_fixture("file_refdelta", "refdelta.git");
+}
+
+# a detached HEAD is named HEAD, and an unborn one is refused naming its branch
+test file__detached_and_unborn_head {
+    var a: A.Allocator;
+    page.make(?a);
+    if (!fixture.have_git()) { ret 77; }
+    var fx: fixture.Fixture;
+    if (!fixture.build(?a, "file_head", ?fx)) { ret 1; }
+    var opened: res[Remote, Error] = open_fixture(?a, ?fx, "detached.git");
+    if (sel opened.err) { ret 2; }
+    var r: Remote = opened.ok;
+    fin { close(?r); }
+    if (!same_head(?a, ?fx, ?r, "detached.git")) { ret 3; }
+    var out:  [2048]u8;
+    val made: err[Error] = repository.init(?a, fixture.path(?fx, "empty", ?out[0]), "trunk");
+    if (sel made.err) { ret 4; }
+    var fresh: res[Remote, Error] = open_fixture(?a, ?fx, "empty");
+    if (sel fresh.err) { ret 5; }
+    fin { close(?fresh.ok); }
+    val got: res[Ref, Error] = head(?fresh.ok, ?a);
+    if (!sel got.err)        { ret 6; }
+    if (!sel got.err.unborn) { ret 7; }
+    val said: error.Message = got.err.unborn;
+    if (said.len != 16 || !memory.equal[u8](?said.text[0], "refs/heads/trunk", 16)) { ret 8; }
+    ret 0;
 }
 
 # returns 0 when opening `url` is refused with an `unsupported` error and
@@ -500,15 +564,29 @@ test remote__mach_template_over_https {
     if (sel heads.err) { ret 12; }
     fin { transport.refs_dnit(?a, ?heads.ok); }
     var main_found: bool  = false;
+    var main_id:    Id;
     var h:          usize = 0;
     for (h < vector.length[Ref](?heads.ok)) {
-        val head: opt[*Ref] = vector.get[Ref](?heads.ok, h);
-        if (sel head.some) {
-            if (str_len(head.some.name) == 4 && memory.equal[u8](head.some.name, "main", 4)) { main_found = true; }
+        val branch: opt[*Ref] = vector.get[Ref](?heads.ok, h);
+        if (sel branch.some) {
+            if (str_len(branch.some.name) == 4 && memory.equal[u8](branch.some.name, "main", 4)) {
+                main_found = true;
+                main_id    = branch.some.id;
+            }
         }
         h = h + 1;
     }
     if (!main_found) { ret 13; }
+    # HEAD is the default branch, main, at the commit refs/heads/ lists for it
+    var resolved: res[Ref, Error] = head(?r, ?a);
+    if (sel resolved.err) {
+        var line: [512]u8;
+        print.eprintln(error.describe(resolved.err, ?line[0], 512));
+        ret 16;
+    }
+    fin { transport.ref_dnit(?a, ?resolved.ok); }
+    if (str_len(resolved.ok.name) != 15 || !memory.equal[u8](resolved.ok.name, "refs/heads/main", 15)) { ret 17; }
+    if (!id.equal(?resolved.ok.id, ?main_id))                                                          { ret 18; }
     # the manifest read alone matches the one the clone wrote
     var manifest: FileRead   = FileRead{commit: tag.id, path: "mach.toml"};
     val got:      err[Error] = files(?r, ?a, ?manifest, 1);

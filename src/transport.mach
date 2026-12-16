@@ -1,6 +1,6 @@
 # the transport contract: how a remote is reached, one member per kind of url
 #
-# a member opens from a url, lists refs under a prefix, and turns wanted
+# a member opens from a url, lists refs under a prefix, resolves HEAD, and turns wanted
 # objects into a store: one commit with its whole tree, commits with their
 # trees and no blobs, or named objects alone. smart http over mach-fetch and a
 # local repository are the members today. a later one (ssh, an archive served
@@ -89,6 +89,11 @@ pub def OpenFun: fun(*A.Allocator, View, *Options, *ptr, **Format) err[Error];
 # appends the remote's refs whose full names start with the prefix, peeled,
 # names allocated from the allocator and ordered by name
 pub def RefsFun: fun(ptr, *A.Allocator, View, *Vector[Ref]) err[Error];
+# resolves the remote's HEAD into a ref named by the full name of the branch
+# it points to, such as `refs/heads/main`, allocated from the allocator, with
+# the commit it peels to. a detached HEAD is named `HEAD`. an unborn one is
+# `Error.unborn` naming its branch, or empty when the remote does not say
+pub def HeadFun: fun(ptr, *A.Allocator, *Ref) err[Error];
 # opens a store holding at least the commit `id` and its tree
 pub def FetchFun: fun(ptr, *Id, *Store) err[Error];
 # opens a store holding at least each of the `count` commits and every tree
@@ -102,6 +107,7 @@ pub rec Transport {
     name:    str;
     open:    OpenFun;
     refs:    RefsFun;
+    head:    HeadFun;
     fetch:   FetchFun;
     trees:   TreesFun;
     objects: ObjectsFun;
@@ -115,6 +121,12 @@ fun by_name(a: *Ref, b: *Ref) i64 {
 # orders a ref list by name, as every member reports it
 pub fun sort_refs(refs: *Vector[Ref]) {
     sort.sort_by[Ref](vector.items[Ref](refs).data, vector.length[Ref](refs), by_name);
+}
+
+# releases one ref's name, as head made it
+pub fun ref_dnit(a: *A.Allocator, ref: *Ref) {
+    if (ref.name != nil) { str_free(a, ref.name); }
+    ref.name = nil;
 }
 
 # releases a ref list and every name in it

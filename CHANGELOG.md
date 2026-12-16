@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `remote.head` resolves a remote's HEAD: the full name of the branch it points to, such as `refs/heads/main`, and the commit it peels to, so a caller reads the default branch without guessing it. A detached HEAD is named `HEAD`. An unborn HEAD is the new `Error.unborn`, naming its branch when the remote says it. `transport.Transport` gains the `head` member, filled by smart http (`ls-refs` with `symrefs`, `peel`, `ref-prefix HEAD`, and `unborn` when offered) and by `file://` (HEAD through loose refs and packed-refs), and `remote.ref_dnit` releases the name (#26).
+
 ## [0.5.2] - 2026-12-11
 
 ### Added
