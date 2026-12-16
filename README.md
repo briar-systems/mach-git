@@ -1,7 +1,7 @@
 # mach-git
 
 A read-only git client for [Mach](https://github.com/briar-systems/mach): list
-a remote's refs, read named files at a commit, write one commit's tree into a
+a remote's refs, resolve its default branch, read named files at a commit, write one commit's tree into a
 directory, and make an empty repository, with no git binary. It speaks smart HTTP protocol v2 over
 [mach-fetch](https://github.com/briar-systems/mach-fetch) and reads local
 repositories through `file://`. There is no push, merge, index or history walk.
@@ -13,8 +13,13 @@ if (sel opened.err) { ret 1; }
 var r: remote.Remote = opened.ok;
 fin { remote.close(?r); }
 
+# HEAD: the default branch's full name, such as refs/heads/main, and its commit
+var head: res[remote.Ref, error.Error] = remote.head(?r, ?a);
+if (sel head.err) { ret 2; }
+fin { remote.ref_dnit(?a, ?head.ok); }
+
 var tags: res[Vector[remote.Ref], error.Error] = remote.tags(?r, ?a);
-if (sel tags.err) { ret 2; }
+if (sel tags.err) { ret 3; }
 fin { remote.refs_dnit(?a, ?tags.ok); }
 # each ref is a name and the commit it peels to, ordered by name. remote.refs
 # lists any prefix, such as refs/heads/
@@ -32,10 +37,10 @@ Import modules by source path: `use git.remote;`, `use git.error;`.
 ## Design
 
 - **Transports** are rows of a scheme table, each a member of
-  `git.transport.Transport`: open from a url, list refs under a prefix, and
-  fetch into an object store one commit with its tree, commits with their trees
+  `git.transport.Transport`: open from a url, list refs under a prefix,
+  resolve HEAD to the branch it names and its commit, and fetch into an object store one commit with its tree, commits with their trees
   and no blobs, or objects by id. `https://` is smart HTTP v2 (`ls-refs` with
-  `peel` and `ref-prefix`, then `fetch` at depth 1, with `filter blob:none`
+  `peel` and `ref-prefix`, and `symrefs` for HEAD, then `fetch` at depth 1, with `filter blob:none`
   for trees alone when the server offers it). `file://` reads a repository
   in place. `ssh://`, `git://` and `host:path` are refused with an error naming
   the transport they would need.
@@ -53,6 +58,8 @@ Import modules by source path: `use git.remote;`, `use git.error;`.
 - **Repositories** made by `git.repository.init` are a `.git` with no objects
   and HEAD naming an unborn branch, which the git cli reads as a fresh
   `git init`.
+- **HEAD** is reported as the full name of the branch it points to. A
+  detached HEAD is named `HEAD`, and an unborn one is `Error.unborn`.
 - **Errors** are values (`git.error.Error`), carrying the server's own message
   from an `ERR` line or the error sideband.
 
