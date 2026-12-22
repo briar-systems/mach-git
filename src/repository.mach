@@ -35,7 +35,7 @@ pub rec Repository {
 
 pub fun from_fs(e: fs.FsError) Error {
     if (sel e.io)    { ret Error.io{e.io}; }
-    if (sel e.alloc) { ret Error.alloc{e.alloc}; }
+    if (sel e.alloc) { ret Error.alloc{e.alloc.error}; }
     ret Error.io{io_error.make(io_error.IO, io_error.OP_READ)};
 }
 
