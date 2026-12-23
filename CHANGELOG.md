@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
+### Changed
+
+- **Breaking:** fetch `^0.3.0` is required, so a project that also depends on fetch moves with it.
+
+### Fixed
+
+- A fetch over https no longer slows to about 300 KB/s where the server sends the framing of its chunks as TLS records of their own. The connection then waited 50 ms at each chunk with the data already received (briar-systems/mach#5517).
+
 ## [0.7.0] - 2026-12-22
 
 ### Changed
