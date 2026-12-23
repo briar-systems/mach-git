@@ -1,6 +1,6 @@
 [project]
 id = "git"
-version = "0.7.0"
+version = "0.8.0"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -75,8 +75,8 @@ pin = "09260e1c617a64dd5c800f061bbd66e0e4ec15a4"
 
 [dep.fetch]
 git = "https://github.com/briar-systems/mach-fetch"
-version = "^0.2.0"
-pin = "b2628226a04ef6cf20dcf01fc14ba31611040d1b"
+version = "^0.3.0"
+pin = "f03ec6cd8c3b58183de3a21e3c4809999d8336b4"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
