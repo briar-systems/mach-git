@@ -1,6 +1,6 @@
 [project]
 id = "git"
-version = "0.6.0"
+version = "0.7.0"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -65,34 +65,34 @@ simd = "scalarize"
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^10.7.0"
-pin = "2f7223e7c4b5ad71385fc4a26095371c84450762"
+version = "^11.0.0"
+pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
 
 [dep.deflate]
 git = "https://github.com/briar-systems/mach-deflate"
-version = "^0.1.2"
-pin = "17e3551bd76d44895fb709ea6ab3cbe5da11752d"
+version = "^0.2.0"
+pin = "09260e1c617a64dd5c800f061bbd66e0e4ec15a4"
 
 [dep.fetch]
 git = "https://github.com/briar-systems/mach-fetch"
-version = "^0.1.1"
-pin = "3e4166ae94cbbec85fbea27eaca6cda59810d93d"
+version = "^0.2.0"
+pin = "b2628226a04ef6cf20dcf01fc14ba31611040d1b"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
-version = "^0.5.0"
-pin = "00aa1ce6594b9d8c4cc835d1e956403d955f4c19"
+version = "^0.6.0"
+pin = "6117a5b39808402d57b71076533798c2bae0281d"
 
 [dep.tls]
 git = "https://github.com/briar-systems/mach-tls"
-version = "^0.19.0"
-pin = "d8f9c1c0e8fc140564a1f2226a3986b9dc6a94c0"
+version = "^0.20.0"
+pin = "5aa1616b52ba98aa34afaac08b7678e6abfa44d6"
 
 [dep.http]
-pin = "cec723bee5a91c3848c8d3b32eb8161a834ca376"
+pin = "799930006e289c883de6fa9f5b79454b01e1dca1"
 
 [dep.encoding]
-pin = "2d12256785b77e3455850fe13f869735e0590f39"
+pin = "db176959068e4957d39ab71e1c5a6d84bc6b63bd"
 
 [dep.crypto]
-pin = "a3da4113ff069871980f95919679f1d7b2fa6c7c"
+pin = "7dbb0693d7af86083b498649c33697486bc247f9"

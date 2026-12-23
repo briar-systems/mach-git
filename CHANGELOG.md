@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** the std dependency moves to `^11.0.0`, so a project that also depends on std moves with it. Building needs mach 8.23.0 or later.
+- deflate `^0.2.0`, fetch `^0.2.0`, pki `^0.6.0`, tls `^0.20.0` are required.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
