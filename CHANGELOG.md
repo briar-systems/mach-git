@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-25
+
+### Changed
+
+- **Breaking:** fetch `^0.4.0` is required, so a project that also depends on fetch moves with it.
+- std `^11.10.0` and tls `^0.21.0` are required.
+
+### Fixed
+
+- `remote.loop_open` opens a loop in memory that was used before (briar-systems/mach-fetch#23). It refused by chance, on what the memory held.
+
 ## [0.8.0] - 2026-12-23
 
 ### Changed
