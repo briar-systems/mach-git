@@ -75,8 +75,8 @@ pin = "4c6980e8d8fdf7db5cf7eb3f93eaa797d807530a"
 
 [dep.fetch]
 git = "https://github.com/briar-systems/mach-fetch"
-version = "^0.9.1"
-pin = "c4e050cee536d8a01fea6065ac4dbf2ddce485d9"
+version = "^0.9.2"
+pin = "0aaccb024891f7363a02722976eab3fb19b35259"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
