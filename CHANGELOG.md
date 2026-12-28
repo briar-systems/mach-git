@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-28
+
+### Fixed
+
+- Opening an HTTPS loop with an empty trust store still fails, but now releases the resolver and its runtime. Projects that also pin fetch should update to 0.9.2 (#35).
+
 ## [0.10.0] - 2026-12-28
 
 ### Changed
