@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-28
+
+### Changed
+
+- **Breaking:** projects that also use fetch must move to `^0.9.1`. The minimum versions of std, deflate and tls are now 11.12.1, 0.2.1 and 0.21.3.
+
+### Fixed
+
+- Closing an HTTPS remote now releases the I/O runtime of its own loop. Remotes that share a loop release its runtime when the caller closes it. Each loop used to leave two file descriptors open on Linux (#33).
+
 ## [0.9.0] - 2026-12-25
 
 ### Changed
