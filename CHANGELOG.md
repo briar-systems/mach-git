@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-29
+
+### Fixed
+
+- A host with more than eight addresses is reached. It was reported as not found (briar-systems/mach-fetch#62).
+
+### Dependencies
+
+- mach-fetch `^0.9.5`.
+
 ## [0.10.3] - 2026-12-29
 
 ### Fixed
