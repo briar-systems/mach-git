@@ -1,5 +1,6 @@
 # errors as values: what failed, with the server's own words when it gave any
 
+use fetch.client;
 use git.id;
 use git.id.Id;
 use A: std.allocator;
@@ -100,7 +101,7 @@ pub fun describe(e: Error, out: *u8, capacity: usize) str {
     or (sel e.url)                         { format.format(?w, "url: {}", ?e.url.text[0]); }
     or (sel e.unsupported)                 { format.format(?w, "unsupported: {}", ?e.unsupported.text[0]); }
     or (sel e.io)                          { format.format(?w, "io: {}", io_error.kind_name(e.io.kind)); }
-    or (sel e.network)                     { format.format(?w, "network: request failed, cause {}", e.network); }
+    or (sel e.network)                     { format.format(?w, "network: {}", client.cause_text(e.network)); }
     or (sel e.status)                      { format.format(?w, "http status {}", e.status); }
     or (sel e.protocol)                    { format.format(?w, "protocol: {}", ?e.protocol.text[0]); }
     or (sel e.server)                      { format.format(?w, "remote: {}", ?e.server.text[0]); }

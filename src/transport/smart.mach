@@ -7,8 +7,12 @@
 # format is known. every command is then a POST to `git-upload-pack`. a
 # fetched pack is read where the response left it: its sideband framing is
 # removed in place, and the wire store reads the bytes there until it closes.
+#
+# every request only reads, so one whose connection went silent or was lost is sent
+# again on another, as often as `ATTEMPTS` says and within the request's timeout.
 
 use fetch.client;
+use fetch.client.retry;
 use git.error;
 use git.error.Error;
 use git.format;
@@ -49,6 +53,13 @@ use std.types.view.view;
 val REQUEST_BYTES: usize = 65536;
 val FIELD_COUNT:   usize = 64;
 val AGENT:         str   = "git/mach-git";
+# how long a server may be silent. git's sends a keepalive every five seconds while it
+# prepares a pack, so this is four of them missed. it sends none before the refs, where
+# this leaves room for a slow answer
+val SILENCE_NS: u64 = 20000000000;
+# how often a request is sent in all. the second is for a connection that was lost, and
+# the third for losing that one too. a server that stays silent fails in about a minute
+val ATTEMPTS: usize = 3;
 # the longest authorization value carried
 val AUTHORIZATION_BYTES: usize = 4096;
 
@@ -139,6 +150,8 @@ fun exchange(s: *Smart, kind: method.Kind, url: str, body: View, out: *View) err
     r.header_count       = count;
     r.body               = body;
     r.timeout_ns         = s.timeout_ns;
+    r.idle_timeout_ns    = SILENCE_NS;
+    r.retries            = retry.up_to(ATTEMPTS);
     r.max_response_bytes = s.max_response_bytes;
     r.replay_safe        = true;
     val status: client.Status = client.fetch(s.loop, ?s.exchange, r);

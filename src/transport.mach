@@ -29,7 +29,7 @@ use std.types.view.view;
 # ---
 # trust:              the anchors an https server is verified against; nil
 #                     refuses https
-# timeout_ns:         the longest one request may take
+# timeout_ns:         the longest one request may take, the times it is sent again included
 # max_response_bytes: the largest response accepted, a fetched pack included
 # authorization:      the whole `Authorization` value every https request
 #                     carries, such as `Basic <base64>`, empty for none. it is
