@@ -20,7 +20,8 @@ jobs:
       matrix:
         # at most three at once against github, over both runners
         include:
-          - { runner: macos-15,       server: github, runs: 400,  workers: 2, pause: 1 }
+          - { runner: macos-15-intel, server: github, runs: 500,  workers: 2, pause: 1 }
+          - { runner: macos-15,       server: github, runs: 400,  workers: 1, pause: 1 }
           - { runner: macos-15,       server: local,  runs: 4000, workers: 3, pause: 0 }
           - { runner: macos-15-intel, server: local,  runs: 4000, workers: 3, pause: 0 }
     defaults:
@@ -53,16 +54,18 @@ jobs:
         run: |
           # the heads of every packet to and from the server and the name servers
           if [ "${{ matrix.server }}" = github ]; then
-            sudo tcpdump -i any -n -s 160 -C 200 -W 5 -w "$RUNNER_TEMP/out/net.pcap" 'port 443 or port 53' > /dev/null 2>&1 &
+            sudo tcpdump -U -i en0 -n -s 120 -C 200 -W 4 -w "$RUNNER_TEMP/out/net.pcap" 'port 443 or port 53' > /dev/null 2>&1 &
           else
-            sudo tcpdump -i lo0 -n -s 120 -C 100 -W 4 -w "$RUNNER_TEMP/out/net.pcap" 'port 8443' > /dev/null 2>&1 &
+            sudo tcpdump -U -i lo0 -n -s 120 -C 100 -W 4 -w "$RUNNER_TEMP/out/net.pcap" 'port 8443' > /dev/null 2>&1 &
           fi
+          sleep 3
+          pgrep -l tcpdump
           python3 -u scratch/hunt.py "$RUNNER_TEMP/template" "$RUNNER_TEMP/out" ${{ matrix.runs }} ${{ matrix.workers }} ${{ matrix.pause }} 55
       - if: always()
         name: gather
         run: |
-          sudo pkill tcpdump || true
-          sleep 1
+          sudo pkill -INT tcpdump || true
+          sleep 3
           sudo chown -R "$USER" "$RUNNER_TEMP/out"
           cp "$RUNNER_TEMP"/server/logs/*.log "$RUNNER_TEMP/out/" 2>/dev/null || true
           ls -la "$RUNNER_TEMP/out"

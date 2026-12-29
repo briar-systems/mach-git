@@ -6,7 +6,7 @@ import json, os, queue, shutil, subprocess, sys, tempfile, threading, time
 
 template, out, runs, workers, pause, minutes = (
     sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), float(sys.argv[6]))
-SLOW = 10.0
+SLOW = 6.0
 os.makedirs(out, exist_ok=True)
 stop_at = time.time() + minutes * 60
 lock = threading.Lock()
@@ -29,30 +29,31 @@ def shell(command, limit=20):
         return "(timed out)\n"
 
 
+def threads_of(pid, name):
+    """one look at every thread. it stops the process for a moment, so it comes late and once"""
+    with open(os.path.join(out, name + ".threads.txt"), "w") as log:
+        log.write(shell(f"sudo lldb -p {pid} --batch -o 'thread list' -o 'thread backtrace all' -o 'register read' -o detach", 120))
+
+
 def watch(child, name, began):
-    """once a second until the run ends: its sockets, their queues and its threads"""
-    pid = child.pid
-    beat = 0
+    """once a second until the run ends: its sockets with their queues, its event queues and its threads"""
+    pid, beat = child.pid, 0
     with open(os.path.join(out, name + ".watch.txt"), "w") as log:
-        while child.poll() is None:
+        while child.returncode is None:
             log.write(f"\n===== {time.time():.3f} after {time.monotonic() - began:.1f} s\n")
-            files = shell(f"sudo lsof -nP -a -p {pid} -iTCP -iUDP -T fqsw")
-            log.write(files)
-            # the queues of every socket whose port the process has
-            ports = {w.split("->")[0].rsplit(":", 1)[1] for line in files.splitlines() for w in line.split() if "->" in w}
-            table = shell("netstat -anv")
-            for line in table.splitlines():
-                if "Recv-Q" in line or any("." + p + " " in line for p in ports):
+            for line in shell("netstat -anv -p tcp; netstat -anv -p udp").splitlines():
+                if "Recv-Q" in line or ".443 " in line or ".8443 " in line or f" {pid} " in line or f":{pid} " in line:
                     log.write(line + "\n")
-            if beat % 20 == 0:
-                log.write(shell(f"sudo lsof -nP -p {pid}"))
-                log.write(shell(f"ps -M -p {pid}"))
-                log.write(shell(f"sudo sample {pid} 1 1 -mayDie", 40))
+            for line in shell(f"sudo lsof -nP -p {pid} -T qs").splitlines():
+                if "TCP" in line or "UDP" in line or "KQUEUE" in line or "COMMAND" in line or "lsof:" in line:
+                    log.write(line + "\n")
+            log.write(shell(f"ps -M -p {pid}"))
             log.flush()
+            if beat == 8:
+                threading.Thread(target=threads_of, args=(pid, name)).start()
             beat += 1
             time.sleep(1)
-        log.write(f"\n===== ended {time.time():.3f} code {child.returncode}\n")
-    say(f"SLOW {name} ended after {time.monotonic() - began:.1f} s with {child.returncode}")
+        log.write(f"\n===== ended, seen {time.time():.3f}, code {child.returncode}\n")
 
 
 def work():
@@ -74,8 +75,13 @@ def work():
                 child.wait(SLOW)
             except subprocess.TimeoutExpired:
                 say(f"SLOW {name} pid {child.pid} is past {SLOW:.0f} s")
-                watch(child, name, began)
+                watcher = threading.Thread(target=watch, args=(child, name, began))
+                watcher.start()
+                child.wait()
             took = time.monotonic() - began
+            if took > SLOW:
+                say(f"SLOW {name} ended at {time.time():.3f} after {took:.2f} s with {child.returncode}")
+                watcher.join()
         text = open(output, errors="replace").read()
         with lock:
             results.append({"run": i, "at": at, "seconds": round(took, 3), "code": child.returncode,
