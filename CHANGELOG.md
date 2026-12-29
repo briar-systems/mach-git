@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A request over HTTPS whose server is silent for 20 s, or whose connection is lost, is sent again on a new connection, three times in all and within `timeout_ns`. One silent connection used to hold a pull for the whole 300 s and then fail it. A 429 or a 503 is sent again too (#38).
+- A network error says what went wrong in words, such as "the server went silent or the time ran out", in place of a number (#38).
+
+### Dependencies
+
+- mach-fetch `^0.9.4` is required.
+
 ## [0.10.2] - 2026-12-28
 
 ### Dependencies
