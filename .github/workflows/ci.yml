@@ -11,85 +11,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hunt:
-    name: ${{ matrix.server }} (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 80
-    strategy:
-      fail-fast: false
-      matrix:
-        # at most three at once against github, over both runners
-        include:
-          - { runner: macos-15-intel, server: github, runs: 500,  workers: 2, pause: 1 }
-          - { runner: macos-15,       server: github, runs: 400,  workers: 1, pause: 1 }
-          - { runner: macos-15,       server: local,  runs: 4000, workers: 3, pause: 0 }
-          - { runner: macos-15-intel, server: local,  runs: 4000, workers: 3, pause: 0 }
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v6
-      - name: install mach
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          MACH_VERSION: 8.27.1
-        run: |
-          export MACH_INSTALL_DIR="$RUNNER_TEMP/mach"
-          curl -fsSL --retry 5 "https://raw.githubusercontent.com/briar-systems/mach/main/dist/install.sh" | sh
-          echo "$MACH_INSTALL_DIR" >> "$GITHUB_PATH"
-      - run: mach --version
-      - name: make the project
-        run: |
-          mkdir -p "$RUNNER_TEMP/template" "$RUNNER_TEMP/out"
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/template/mach.toml" https://raw.githubusercontent.com/briar-systems/mach-bench/main/lang/mach/mach.toml
-          mach dep pull "$RUNNER_TEMP/template"
-      - if: matrix.server == 'local'
-        name: start the server
-        run: |
-          brew install --quiet nginx
-          bash scratch/server.sh "$RUNNER_TEMP/server"
-          sed -i '' 's|https://github.com/briar-systems/mach-std|https://localhost:8443/git/mach-std|' "$RUNNER_TEMP/template/mach.toml"
-          echo "SSL_CERT_FILE=$RUNNER_TEMP/server/ca.pem" >> "$GITHUB_ENV"
-      - name: repeat
-        run: |
-          # the heads of every packet to and from the server and the name servers
-          if [ "${{ matrix.server }}" = github ]; then
-            sudo tcpdump -U -i en0 -n -s 120 -C 200 -W 4 -w "$RUNNER_TEMP/out/net.pcap" 'port 443 or port 53' > /dev/null 2>&1 &
-          else
-            sudo tcpdump -U -i lo0 -n -s 120 -C 100 -W 4 -w "$RUNNER_TEMP/out/net.pcap" 'port 8443' > /dev/null 2>&1 &
-          fi
-          sleep 3
-          pgrep -l tcpdump
-          python3 -u scratch/hunt.py "$RUNNER_TEMP/template" "$RUNNER_TEMP/out" ${{ matrix.runs }} ${{ matrix.workers }} ${{ matrix.pause }} 55
-      - if: always()
-        name: gather
-        run: |
-          sudo pkill -INT tcpdump || true
-          sleep 3
-          sudo chown -R "$USER" "$RUNNER_TEMP/out"
-          cp "$RUNNER_TEMP"/server/logs/*.log "$RUNNER_TEMP/out/" 2>/dev/null || true
-          ls -la "$RUNNER_TEMP/out"
-          # packets are kept only when a run was slow or failed
-          if ! ls "$RUNNER_TEMP"/out/*.watch.txt > /dev/null 2>&1 && ! grep -qE '"code": -?[1-9]' "$RUNNER_TEMP/out/results.json"; then rm -f "$RUNNER_TEMP"/out/net.pcap*; fi
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.server }}-${{ matrix.runner }}
-          path: ${{ runner.temp }}/out
-          retention-days: 14
-
   # two tests of zunk over plain http on loopback, briar-systems/zunk#311 and #330
   zunk:
-    name: zunk (${{ matrix.runner }}, ${{ matrix.workers }} at once)
+    name: zunk (${{ matrix.runner }}, std ${{ matrix.std }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15,       workers: 2 }
-          - { runner: macos-15,       workers: 12 }
-          - { runner: macos-15-intel, workers: 12 }
+          - { runner: macos-15,       workers: 12, std: "=11.15.0" }
+          - { runner: macos-15,       workers: 12, std: "=11.15.1" }
+          - { runner: macos-15,       workers: 12, std: "=11.17.0" }
+          - { runner: macos-15-intel, workers: 12, std: "=11.17.0" }
     defaults:
       run:
         shell: bash
@@ -119,5 +53,8 @@ jobs:
           s = s[:i] + s[i:].replace(old, 'scenario_said(?s, "hidden")) { print.eprintlnf("said: {}", bytes_str(?s.why)); ret 7; }', 1)
           open(p, "w").write(s)
           X
+          mach project set . "dep.std.version=${{ matrix.std }}"
+          mach dep update . std
           mach dep pull .
-      - run: python3 -u scratch/zunk.py zunk 20 ${{ matrix.workers }}
+          grep -m1 '^version' dep/std/mach.toml
+      - run: python3 -u scratch/zunk.py zunk 10 ${{ matrix.workers }}
