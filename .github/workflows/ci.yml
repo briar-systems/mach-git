@@ -2,39 +2,28 @@ name: CI
 
 on:
   pull_request:
-  workflow_dispatch:
-    inputs:
-      runners:
-        description: runners to test on, as a JSON array, e.g. ["macos-15", "windows-latest"]
-        type: string
-  workflow_call:
-    inputs:
-      runners:
-        type: string
-      profile:
-        type: string
-        default: debug
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  PROFILE: ${{ inputs.profile || 'debug' }}
+  cancel-in-progress: true
 
 jobs:
-  # every runner builds every artifact for every target and tests the ones it can run
-  test:
-    name: test (${{ matrix.runner }})
+  hunt:
+    name: ${{ matrix.server }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(inputs.runners || '["ubuntu-latest"]') }}
+        # at most three at once against github, over both runners
+        include:
+          - { runner: macos-15,       server: github, runs: 400,  workers: 2, pause: 1 }
+          - { runner: macos-15-intel, server: github, runs: 200,  workers: 1, pause: 1 }
+          - { runner: macos-15,       server: local,  runs: 3000, workers: 3, pause: 0 }
+          - { runner: macos-15-intel, server: local,  runs: 3000, workers: 3, pause: 0 }
     defaults:
       run:
         shell: bash
@@ -43,28 +32,45 @@ jobs:
       - name: install mach
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          MACH_VERSION: 8.27.1
         run: |
-          export MACH_VERSION="$(awk -F'"' '/^\[/{p=($0=="[project]")} p&&/^mach[ \t]*=/{print $2; exit}' mach.toml)"
-          [ -n "$MACH_VERSION" ] || { echo "::error::mach.toml has no [project].mach range"; exit 1; }
-          url="https://raw.githubusercontent.com/briar-systems/mach/main/dist"
-          if [ "$RUNNER_OS" = Windows ]; then
-            export MACH_INSTALL_DIR="$(cygpath -w "$RUNNER_TEMP/mach")"
-            pwsh -NoProfile -Command "irm -MaximumRetryCount 5 -RetryIntervalSec 5 $url/install.ps1 | iex"
-          else
-            export MACH_INSTALL_DIR="$RUNNER_TEMP/mach"
-            curl -fsSL --retry 5 -o "$RUNNER_TEMP/install.sh" "$url/install.sh"
-            sh "$RUNNER_TEMP/install.sh"
-          fi
+          export MACH_INSTALL_DIR="$RUNNER_TEMP/mach"
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/briar-systems/mach/main/dist/install.sh" | sh
           echo "$MACH_INSTALL_DIR" >> "$GITHUB_PATH"
       - run: mach --version
-      - run: mach dep pull .
-      - if: strategy.job-index == 0
-        run: mach fmt --check .
-      - run: mach test . --all -p "$PROFILE"
-
-  gate:
-    if: always()
-    needs: [test]
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 1 || 0 }}
+      - name: make the project
+        run: |
+          mkdir -p "$RUNNER_TEMP/template" "$RUNNER_TEMP/out"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/template/mach.toml" https://raw.githubusercontent.com/briar-systems/mach-bench/main/lang/mach/mach.toml
+          mach dep pull "$RUNNER_TEMP/template"
+      - if: matrix.server == 'local'
+        name: start the server
+        run: |
+          bash scratch/server.sh "$RUNNER_TEMP/server"
+          sed -i '' 's|https://github.com/briar-systems/mach-std|https://localhost:8443/git/mach-std|' "$RUNNER_TEMP/template/mach.toml"
+          echo "SSL_CERT_FILE=$RUNNER_TEMP/server/ca.pem" >> "$GITHUB_ENV"
+      - name: repeat
+        run: |
+          # the heads of every packet to and from the server and the name servers
+          if [ "${{ matrix.server }}" = github ]; then
+            sudo tcpdump -i any -n -s 160 -C 200 -W 5 -w "$RUNNER_TEMP/out/net.pcap" 'port 443 or port 53' > /dev/null 2>&1 &
+          else
+            sudo tcpdump -i lo0 -n -s 120 -C 100 -W 4 -w "$RUNNER_TEMP/out/net.pcap" 'port 8443' > /dev/null 2>&1 &
+          fi
+          python3 -u scratch/hunt.py "$RUNNER_TEMP/template" "$RUNNER_TEMP/out" ${{ matrix.runs }} ${{ matrix.workers }} ${{ matrix.pause }} 55
+      - if: always()
+        name: gather
+        run: |
+          sudo pkill tcpdump || true
+          sleep 1
+          sudo chown -R "$USER" "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP"/server/logs/*.log "$RUNNER_TEMP/out/" 2>/dev/null || true
+          ls -la "$RUNNER_TEMP/out"
+          # packets are kept only when a run was slow or failed
+          if ! ls "$RUNNER_TEMP"/out/*.watch.txt > /dev/null 2>&1 && ! grep -qE '"code": -?[1-9]' "$RUNNER_TEMP/out/results.json"; then rm -f "$RUNNER_TEMP"/out/net.pcap*; fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.server }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14
