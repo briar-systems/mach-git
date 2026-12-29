@@ -80,6 +80,9 @@ def work():
         with lock:
             results.append({"run": i, "at": at, "seconds": round(took, 3), "code": child.returncode,
                             "output": text if child.returncode or took > SLOW else ""})
+        if child.returncode and sum(1 for r in results if r["code"]) == 20 and len(results) < 25:
+            say("every run fails, so this measures nothing")
+            os._exit(1)
         if child.returncode:
             say(f"FAILED {name} after {took:.1f} s with {child.returncode}: {text.strip()[-400:]}")
         shutil.rmtree(room, ignore_errors=True)

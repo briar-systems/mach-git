@@ -21,9 +21,8 @@ jobs:
         # at most three at once against github, over both runners
         include:
           - { runner: macos-15,       server: github, runs: 400,  workers: 2, pause: 1 }
-          - { runner: macos-15-intel, server: github, runs: 200,  workers: 1, pause: 1 }
-          - { runner: macos-15,       server: local,  runs: 3000, workers: 3, pause: 0 }
-          - { runner: macos-15-intel, server: local,  runs: 3000, workers: 3, pause: 0 }
+          - { runner: macos-15,       server: local,  runs: 4000, workers: 3, pause: 0 }
+          - { runner: macos-15-intel, server: local,  runs: 4000, workers: 3, pause: 0 }
     defaults:
       run:
         shell: bash
@@ -46,6 +45,7 @@ jobs:
       - if: matrix.server == 'local'
         name: start the server
         run: |
+          brew install --quiet nginx
           bash scratch/server.sh "$RUNNER_TEMP/server"
           sed -i '' 's|https://github.com/briar-systems/mach-std|https://localhost:8443/git/mach-std|' "$RUNNER_TEMP/template/mach.toml"
           echo "SSL_CERT_FILE=$RUNNER_TEMP/server/ca.pem" >> "$GITHUB_ENV"
@@ -74,3 +74,47 @@ jobs:
           name: ${{ matrix.server }}-${{ matrix.runner }}
           path: ${{ runner.temp }}/out
           retention-days: 14
+
+  # two tests of zunk over plain http on loopback, briar-systems/zunk#311 and #330
+  zunk:
+    name: zunk (${{ matrix.runner }}, ${{ matrix.workers }} at once)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15,       workers: 2 }
+          - { runner: macos-15,       workers: 12 }
+          - { runner: macos-15-intel, workers: 12 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: briar-systems/zunk
+          path: zunk
+      - name: install mach
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MACH_VERSION: 8.27.1
+        run: |
+          export MACH_INSTALL_DIR="$RUNNER_TEMP/mach"
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/briar-systems/mach/main/dist/install.sh" | sh
+          echo "$MACH_INSTALL_DIR" >> "$GITHUB_PATH"
+      - name: have the test say what it was told
+        run: |
+          cd zunk
+          python3 - <<'X'
+          p = "src/test/scenario.mach"
+          s = open(p).read()
+          old = 'scenario_said(?s, "hidden")) { ret 7; }'
+          assert old in s
+          i = s.index("test mcp__http_streamable_json_and_sse")
+          s = s[:i] + s[i:].replace(old, 'scenario_said(?s, "hidden")) { print.eprintlnf("said: {}", bytes_str(?s.why)); ret 7; }', 1)
+          open(p, "w").write(s)
+          X
+          mach dep pull .
+      - run: python3 -u scratch/zunk.py zunk 20 ${{ matrix.workers }}
