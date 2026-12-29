@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-29
+
 ### Fixed
 
 - A request over HTTPS whose server is silent for 20 s, or whose connection is lost, is sent again on a new connection, three times in all and within `timeout_ns`. One silent connection used to hold a pull for the whole 300 s and then fail it. A 429 or a 503 is sent again too (#38).
