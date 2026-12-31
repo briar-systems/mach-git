@@ -1,0 +1,548 @@
+# pure-mach git object, delta, packfile v2, and pack index v2 builders for tests
+
+use deflate.crc32;
+use deflate.zlib;
+use git.format;
+use git.id;
+use git.id.Id;
+use git.object;
+use git.pack;
+use A: std.allocator;
+use std.collections.sort;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# identity and committer timestamp shared by every fixture commit and tag
+pub val IDENTITY:  str = "fixture <fixture@example.com>";
+pub val TIMESTAMP: str = "1767225600 +0000";
+
+# one tree entry before encoding into a git tree object
+# ---
+# mode: octal mode string such as "100644", "100755", "120000", or "40000"
+# name: path component name
+# id:   object id
+# dir:  true when sorting as a directory (trailing '/')
+pub rec TreeItem {
+    mode: str;
+    name: str;
+    id:   Id;
+    dir:  bool;
+}
+
+# one object held in memory for packing
+# ---
+# kind:       git object kind (COMMIT, TREE, BLOB, TAG)
+# id:         computed object id
+# data:       raw object payload bytes
+# len:        payload length in bytes
+# delta_base: index into the object list to delta against, or NO_BASE
+pub val NO_BASE: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+pub rec RawObject {
+    kind:       object.Kind;
+    id:         Id;
+    data:       *u8;
+    len:        usize;
+    delta_base: usize;
+}
+
+# appends a single byte into `dst`
+fun push_byte(dst: *Vector[u8], b: u8) bool {
+    val pushed: res[usize, A.Error] = vector.push[u8](dst, b);
+    ret sel pushed.ok;
+}
+
+# appends `len` bytes at `src` into `dst`
+pub fun append(dst: *Vector[u8], src: *u8, len: usize) bool {
+    var i: usize = 0;
+    for (i < len) {
+        if (!push_byte(dst, src[i])) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# appends a nul-terminated string without its terminator
+pub fun append_str(dst: *Vector[u8], s: str) bool {
+    ret append(dst, s::*u8, str_len(s));
+}
+
+# appends a big-endian u32
+fun append_be32(dst: *Vector[u8], v: u32) bool {
+    var b: [4]u8 = [4]u8{
+        ((v >> 24) & 0xff)::u8,
+        ((v >> 16) & 0xff)::u8,
+        ((v >> 8) & 0xff)::u8,
+        (v & 0xff)::u8,
+    };
+    ret append(dst, ?b[0], 4);
+}
+
+# appends a base-128 little-endian varint (git delta header size encoding)
+fun append_varint(dst: *Vector[u8], value: usize) bool {
+    var v: usize = value;
+    for {
+        var b: u8 = (v & 0x7f)::u8;
+        v = v >> 7;
+        if (v != 0) { b = b | 0x80; }
+        val pushed: res[usize, A.Error] = vector.push[u8](dst, b);
+        if (sel pushed.err) { ret false; }
+        if (v == 0)         { brk; }
+    }
+    ret true;
+}
+
+# appends an object's lowercase hex id
+fun append_hex(dst: *Vector[u8], oid: *Id) bool {
+    var hex: [id.HEX_CAPACITY]u8;
+    id.hex(oid, ?hex[0]);
+    ret append(dst, ?hex[0], oid.size::usize * 2);
+}
+
+# compares two tree items using git's canonical sort order
+fun compare_tree_item(a: *TreeItem, b: *TreeItem) i64 {
+    val al: usize = str_len(a.name);
+    val bl: usize = str_len(b.name);
+    var n:  usize = al;
+    if (bl < n) { n = bl; }
+    var i: usize = 0;
+    for (i < n) {
+        if (a.name[i] != b.name[i]) {
+            if (a.name[i] < b.name[i]) { ret -1; }
+            ret 1;
+        }
+        i = i + 1;
+    }
+    var ac: i32 = 0;
+    if (a.dir) { ac = '/'::i32; }
+    var bc: i32 = 0;
+    if (b.dir)    { bc = '/'::i32; }
+    if (al == bl) { ret (ac - bc)::i64; }
+    if (al < bl) {
+        if (ac == 0) { ret -1; }
+        ret (ac - b.name[i]::i32)::i64;
+    }
+    if (bc == 0) { ret 1; }
+    ret (a.name[i]::i32 - bc)::i64;
+}
+
+# copies bytes into allocator `a` and registers the object in `pool`
+pub fun add_object(a: *A.Allocator, pool: *Vector[RawObject], kind: object.Kind, data: *u8, len: usize, delta_base: usize, out_idx: *usize) bool {
+    var copy: *u8 = nil;
+    if (len > 0) {
+        val made: res[*u8, A.Error] = A.allocate[u8](a, len);
+        if (sel made.err) { ret false; }
+        copy = made.ok;
+        memory.copy[u8](copy, data, len);
+    }
+    val oid:    Id                  = object.id_of(?format.SHA1, kind, copy, len);
+    val pushed: res[usize, A.Error] = vector.push[RawObject](pool, RawObject{
+        kind:       kind,
+        id:         oid,
+        data:       copy,
+        len:        len,
+        delta_base: delta_base,
+    });
+    if (sel pushed.err) { ret false; }
+    @out_idx = pushed.ok - 1;
+    ret true;
+}
+
+# encodes a git tree object from `items` (sorted in place) and registers it
+pub fun add_tree(a: *A.Allocator, pool: *Vector[RawObject], items: *TreeItem, count: usize, out_id: *Id) bool {
+    sort.sort_by[TreeItem](items, count, compare_tree_item);
+    var buf: Vector[u8] = vector.init[u8](a);
+    var i:   usize      = 0;
+    for (i < count) {
+        val it: *TreeItem = ?items[i];
+        if (!append_str(?buf, it.mode))                         { ret false; }
+        if (!push_byte(?buf, ' '))                              { ret false; }
+        if (!append_str(?buf, it.name))                         { ret false; }
+        if (!push_byte(?buf, 0))                                { ret false; }
+        if (!append(?buf, id.bytes(?it.id), it.id.size::usize)) { ret false; }
+        i = i + 1;
+    }
+    var idx: usize = 0;
+    if (!add_object(a, pool, object.TREE, buf.data, buf.len, NO_BASE, ?idx)) { ret false; }
+    @out_id = pool.data[idx].id;
+    ret true;
+}
+
+# encodes a git commit object and registers it
+pub fun add_commit(a: *A.Allocator, pool: *Vector[RawObject], tree_id: *Id, parent: *Id, message: str, out_id: *Id) bool {
+    var buf: Vector[u8] = vector.init[u8](a);
+    if (!append_str(?buf, "tree ")) { ret false; }
+    if (!append_hex(?buf, tree_id)) { ret false; }
+    if (!push_byte(?buf, '\n'))     { ret false; }
+    if (parent != nil) {
+        if (!append_str(?buf, "parent ")) { ret false; }
+        if (!append_hex(?buf, parent))    { ret false; }
+        if (!push_byte(?buf, '\n'))       { ret false; }
+    }
+    if (!append_str(?buf, "author "))      { ret false; }
+    if (!append_str(?buf, IDENTITY))       { ret false; }
+    if (!push_byte(?buf, ' '))             { ret false; }
+    if (!append_str(?buf, TIMESTAMP))      { ret false; }
+    if (!append_str(?buf, "\ncommitter ")) { ret false; }
+    if (!append_str(?buf, IDENTITY))       { ret false; }
+    if (!push_byte(?buf, ' '))             { ret false; }
+    if (!append_str(?buf, TIMESTAMP))      { ret false; }
+    if (!append_str(?buf, "\n\n"))         { ret false; }
+    if (!append_str(?buf, message))        { ret false; }
+    var idx: usize = 0;
+    if (!add_object(a, pool, object.COMMIT, buf.data, buf.len, NO_BASE, ?idx)) { ret false; }
+    @out_id = pool.data[idx].id;
+    ret true;
+}
+
+# encodes a git annotated tag object and registers it
+pub fun add_tag(a: *A.Allocator, pool: *Vector[RawObject], target: *Id, target_kind: object.Kind, name: str, message: str, out_id: *Id) bool {
+    var buf: Vector[u8] = vector.init[u8](a);
+    if (!append_str(?buf, "object "))                     { ret false; }
+    if (!append_hex(?buf, target))                        { ret false; }
+    if (!append_str(?buf, "\ntype "))                     { ret false; }
+    if (!append_str(?buf, object.kind_name(target_kind))) { ret false; }
+    if (!append_str(?buf, "\ntag "))                      { ret false; }
+    if (!append_str(?buf, name))                          { ret false; }
+    if (!append_str(?buf, "\ntagger "))                   { ret false; }
+    if (!append_str(?buf, IDENTITY))                      { ret false; }
+    if (!push_byte(?buf, ' '))                            { ret false; }
+    if (!append_str(?buf, TIMESTAMP))                     { ret false; }
+    if (!append_str(?buf, "\n\n"))                        { ret false; }
+    if (!append_str(?buf, message))                       { ret false; }
+    var idx: usize = 0;
+    if (!add_object(a, pool, object.TAG, buf.data, buf.len, NO_BASE, ?idx)) { ret false; }
+    @out_id = pool.data[idx].id;
+    ret true;
+}
+
+# emits a git delta copy instruction (chunked at 0x10000 bytes)
+fun emit_copy(dst: *Vector[u8], offset: usize, size: usize) bool {
+    var off: usize = offset;
+    var rem: usize = size;
+    for (rem > 0) {
+        var chunk: usize = rem;
+        if (chunk > 0x10000) { chunk = 0x10000; }
+        var op:  u8    = 0x80;
+        var buf: [8]u8;
+        var n:   usize = 0;
+        if ((off & 0xff) != 0) {
+            op     = op | 0x01;
+            buf[n] = (off & 0xff)::u8;
+            n      = n + 1;
+        }
+        if (((off >> 8) & 0xff) != 0) {
+            op     = op | 0x02;
+            buf[n] = ((off >> 8) & 0xff)::u8;
+            n      = n + 1;
+        }
+        if (((off >> 16) & 0xff) != 0) {
+            op     = op | 0x04;
+            buf[n] = ((off >> 16) & 0xff)::u8;
+            n      = n + 1;
+        }
+        if (((off >> 24) & 0xff) != 0) {
+            op     = op | 0x08;
+            buf[n] = ((off >> 24) & 0xff)::u8;
+            n      = n + 1;
+        }
+        if (chunk != 0x10000) {
+            if ((chunk & 0xff) != 0) {
+                op     = op | 0x10;
+                buf[n] = (chunk & 0xff)::u8;
+                n      = n + 1;
+            }
+            if (((chunk >> 8) & 0xff) != 0) {
+                op     = op | 0x20;
+                buf[n] = ((chunk >> 8) & 0xff)::u8;
+                n      = n + 1;
+            }
+            if (((chunk >> 16) & 0xff) != 0) {
+                op     = op | 0x40;
+                buf[n] = ((chunk >> 16) & 0xff)::u8;
+                n      = n + 1;
+            }
+        }
+        if (!push_byte(dst, op))      { ret false; }
+        if (!append(dst, ?buf[0], n)) { ret false; }
+        off = off + chunk;
+        rem = rem - chunk;
+    }
+    ret true;
+}
+
+# emits a git delta insert instruction (chunked at 127 bytes)
+fun emit_insert(dst: *Vector[u8], data: *u8, size: usize) bool {
+    var pos: usize = 0;
+    for (pos < size) {
+        var chunk: usize = size - pos;
+        if (chunk > 127)                     { chunk = 127; }
+        if (!push_byte(dst, chunk::u8))      { ret false; }
+        if (!append(dst, ?data[pos], chunk)) { ret false; }
+        pos = pos + chunk;
+    }
+    ret true;
+}
+
+# encodes a git delta transforming `base` into `target` via common prefix/suffix copies and middle insert
+pub fun encode_delta(a: *A.Allocator, base: *u8, base_len: usize, target: *u8, target_len: usize, out: *Vector[u8]) bool {
+    @out = vector.init[u8](a);
+    if (!append_varint(out, base_len))   { ret false; }
+    if (!append_varint(out, target_len)) { ret false; }
+    var pre: usize = 0;
+    for (pre < base_len && pre < target_len && base[pre] == target[pre]) { pre = pre + 1; }
+    var suf: usize = 0;
+    for (suf < base_len - pre && suf < target_len - pre && base[base_len - 1 - suf] == target[target_len - 1 - suf]) {
+        suf = suf + 1;
+    }
+    if (pre > 0) {
+        if (!emit_copy(out, 0, pre)) { ret false; }
+    }
+    val mid: usize = target_len - pre - suf;
+    if (mid > 0) {
+        if (!emit_insert(out, ?target[pre], mid)) { ret false; }
+    }
+    if (suf > 0) {
+        if (!emit_copy(out, base_len - suf, suf)) { ret false; }
+    }
+    ret true;
+}
+
+# appends a pack entry header (type and inflated size)
+fun append_entry_header(dst: *Vector[u8], kind: u8, size: usize) bool {
+    var rem:   usize = size;
+    var first: u8    = ((kind & 7) << 4) | (rem & 0x0f)::u8;
+    rem = rem >> 4;
+    if (rem != 0)               { first = first | 0x80; }
+    if (!push_byte(dst, first)) { ret false; }
+    for (rem != 0) {
+        var b: u8 = (rem & 0x7f)::u8;
+        rem = rem >> 7;
+        if (rem != 0)           { b = b | 0x80; }
+        if (!push_byte(dst, b)) { ret false; }
+    }
+    ret true;
+}
+
+# appends a git OFS_DELTA backward offset
+fun append_ofs_distance(dst: *Vector[u8], dist: usize) bool {
+    var tmp: [16]u8;
+    var n:   usize = 0;
+    tmp[n] = (dist & 0x7f)::u8;
+    n      = n + 1;
+    var v: usize = dist >> 7;
+    for (v > 0) {
+        v      = v - 1;
+        tmp[n] = (0x80 | (v & 0x7f))::u8;
+        n      = n + 1;
+        v      = v >> 7;
+    }
+    for (n > 0) {
+        n = n - 1;
+        if (!push_byte(dst, tmp[n])) { ret false; }
+    }
+    ret true;
+}
+
+# one entry recorded while writing a pack, used to build the .idx v2 file
+rec PackIndexEntry {
+    id:     Id;
+    offset: usize;
+    crc:    u32;
+}
+
+fun compare_index_entry(a: *PackIndexEntry, b: *PackIndexEntry) i64 {
+    val ab: *u8   = id.bytes(?a.id);
+    val bb: *u8   = id.bytes(?b.id);
+    var i:  usize = 0;
+    for (i < 20) {
+        if (ab[i] != bb[i]) {
+            if (ab[i] < bb[i]) { ret -1; }
+            ret 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# builds a git packfile v2 and matching .idx v2 from `pool`
+# ---
+# a:        allocator for output vectors and scratch buffers
+# pool:     objects to pack (a delta's base must precede it in the pool)
+# use_ofs:  true for OFS_DELTA entries, false for REF_DELTA entries
+# out_pack: receives the packfile bytes
+# out_idx:  receives the v2 index bytes (may be nil when only the pack is needed)
+# out_sum:  receives the 20-byte pack checksum (may be nil)
+pub fun build_pack(a: *A.Allocator, pool: *Vector[RawObject], use_ofs: bool, out_pack: *Vector[u8], out_idx: *Vector[u8], out_sum: *[20]u8) bool {
+    @out_pack = vector.init[u8](a);
+    val count: usize = vector.length[RawObject](pool);
+    if (!append_str(out_pack, "PACK"))      { ret false; }
+    if (!append_be32(out_pack, 2))          { ret false; }
+    if (!append_be32(out_pack, count::u32)) { ret false; }
+
+    var offsets: Vector[usize]          = vector.init[usize](a);
+    var entries: Vector[PackIndexEntry] = vector.init[PackIndexEntry](a);
+
+    var i: usize = 0;
+    for (i < count) {
+        val obj:        *RawObject          = ?pool.data[i];
+        val entry_off:  usize               = out_pack.len;
+        val off_pushed: res[usize, A.Error] = vector.push[usize](?offsets, entry_off);
+        if (sel off_pushed.err) { ret false; }
+
+        var payload_data: *u8   = obj.data;
+        var payload_len:  usize = obj.len;
+        var delta_buf:    Vector[u8];
+
+        if (obj.delta_base != NO_BASE && obj.delta_base < i) {
+            val base: *RawObject = ?pool.data[obj.delta_base];
+            if (!encode_delta(a, base.data, base.len, obj.data, obj.len, ?delta_buf)) { ret false; }
+            payload_data = delta_buf.data;
+            payload_len  = delta_buf.len;
+            if (use_ofs) {
+                if (!append_entry_header(out_pack, pack.OFS_DELTA, payload_len)) { ret false; }
+                val base_off: usize = offsets.data[obj.delta_base];
+                if (!append_ofs_distance(out_pack, entry_off - base_off)) { ret false; }
+            }
+            or {
+                if (!append_entry_header(out_pack, pack.REF_DELTA, payload_len)) { ret false; }
+                if (!append(out_pack, id.bytes(?base.id), 20))                   { ret false; }
+            }
+        }
+        or {
+            if (!append_entry_header(out_pack, obj.kind, payload_len)) { ret false; }
+        }
+
+        val comp: res[Vector[u8], zlib.DeflateError] = zlib.compress_alloc(a, zlib.DEFAULT_LEVEL, payload_data, payload_len);
+        if (sel comp.err)                                 { ret false; }
+        if (!append(out_pack, comp.ok.data, comp.ok.len)) { ret false; }
+
+        val crc:        u32                 = crc32.hash(?out_pack.data[entry_off], out_pack.len - entry_off);
+        val ent_pushed: res[usize, A.Error] = vector.push[PackIndexEntry](?entries, PackIndexEntry{id: obj.id, offset: entry_off, crc: crc});
+        if (sel ent_pushed.err) { ret false; }
+        i = i + 1;
+    }
+
+    var pack_sum: [20]u8;
+    format.SHA1.hash(out_pack.data, out_pack.len, nil, 0, ?pack_sum[0]);
+    if (!append(out_pack, ?pack_sum[0], 20)) { ret false; }
+    if (out_sum != nil)                      { memory.copy[u8](?out_sum[0][0], ?pack_sum[0], 20); }
+
+    if (out_idx == nil) { ret true; }
+
+    @out_idx = vector.init[u8](a);
+    sort.sort_by[PackIndexEntry](entries.data, entries.len, compare_index_entry);
+
+    # magic + version 2
+    var magic: [4]u8 = [4]u8{0xff, 't', 'O', 'c'};
+    if (!append(out_idx, ?magic[0], 4)) { ret false; }
+    if (!append_be32(out_idx, 2))       { ret false; }
+
+    # 256-entry fanout table
+    var fanout: [256]u32;
+    i = 0;
+    for (i < entries.len) {
+        val first: usize = id.bytes(?entries.data[i].id)[0]::usize;
+        fanout[first] = fanout[first] + 1;
+        i             = i + 1;
+    }
+    var running: u32   = 0;
+    var b:       usize = 0;
+    for (b < 256) {
+        running = running + fanout[b];
+        if (!append_be32(out_idx, running)) { ret false; }
+        b = b + 1;
+    }
+
+    # sorted object ids
+    i = 0;
+    for (i < entries.len) {
+        if (!append(out_idx, id.bytes(?entries.data[i].id), 20)) { ret false; }
+        i = i + 1;
+    }
+
+    # crc32 table
+    i = 0;
+    for (i < entries.len) {
+        if (!append_be32(out_idx, entries.data[i].crc)) { ret false; }
+        i = i + 1;
+    }
+
+    # 32-bit offset table
+    i = 0;
+    for (i < entries.len) {
+        if (!append_be32(out_idx, entries.data[i].offset::u32)) { ret false; }
+        i = i + 1;
+    }
+
+    # pack checksum, then index checksum
+    if (!append(out_idx, ?pack_sum[0], 20)) { ret false; }
+    var idx_sum: [20]u8;
+    format.SHA1.hash(out_idx.data, out_idx.len, nil, 0, ?idx_sum[0]);
+    if (!append(out_idx, ?idx_sum[0], 20)) { ret false; }
+
+    ret true;
+}
+
+# writes a single loose object into `<gitdir>/objects/<xx>/<rest>`
+pub fun write_loose_object(a: *A.Allocator, gitdir: str, obj: *RawObject) bool {
+    var head: [32]u8;
+    val hlen: usize      = object.header(obj.kind, obj.len, ?head[0]);
+    var raw:  Vector[u8] = vector.init[u8](a);
+    if (!append(?raw, ?head[0], hlen))    { ret false; }
+    if (!append(?raw, obj.data, obj.len)) { ret false; }
+    val comp: res[Vector[u8], zlib.DeflateError] = zlib.compress_alloc(a, zlib.DEFAULT_LEVEL, raw.data, raw.len);
+    if (sel comp.err) { ret false; }
+    var hex: [id.HEX_CAPACITY]u8;
+    id.hex(?obj.id, ?hex[0]);
+    var dir_buf: [2048]u8;
+    var at:      usize = 0;
+    val glen:    usize = str_len(gitdir);
+    if (glen + 50 >= 2048) { ret false; }
+    memory.copy[u8](?dir_buf[0], gitdir::*u8, glen);
+    at = glen;
+    memory.copy[u8](?dir_buf[at], "/objects/", 9);
+    at              = at + 9;
+    dir_buf[at]     = hex[0];
+    dir_buf[at + 1] = hex[1];
+    dir_buf[at + 2] = 0;
+    val made: err[fs.FsError] = fs.create_dir_all(a, ?dir_buf[0], 0o755);
+    if (sel made.err) { ret false; }
+    dir_buf[at + 2] = '/';
+    memory.copy[u8](?dir_buf[at + 3], ?hex[2], 38);
+    dir_buf[at + 41] = 0;
+    val wrote: err[fs.FsError] = fs.write_bytes(?dir_buf[0], comp.ok.data, comp.ok.len, 0o644);
+    ret sel wrote.ok;
+}
+
+# writes `data` of `len` bytes to `path`, creating parent directories when needed
+pub fun write_file(a: *A.Allocator, path: str, data: *u8, len: usize, mode: i32) bool {
+    val n:     usize = str_len(path);
+    var slash: usize = n;
+    for (slash > 0 && path[slash - 1] != '/') { slash = slash - 1; }
+    if (slash > 1) {
+        var dir: [2048]u8;
+        if (slash >= 2048) { ret false; }
+        memory.copy[u8](?dir[0], path::*u8, slash - 1);
+        dir[slash - 1] = 0;
+        val made: err[fs.FsError] = fs.create_dir_all(a, ?dir[0], 0o755);
+        if (sel made.err) { ret false; }
+    }
+    val wrote: err[fs.FsError] = fs.write_bytes(path, data, len, mode);
+    ret sel wrote.ok;
+}
+
+# writes a nul-terminated string to `path`
+pub fun write_text_file(a: *A.Allocator, path: str, text: str) bool {
+    ret write_file(a, path, text::*u8, str_len(text), 0o644);
+}

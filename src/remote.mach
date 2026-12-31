@@ -318,25 +318,64 @@ use std.format;
 #[testing]
 use std.io.writer;
 
+#[testing]
+use fs: std.filesystem;
+#[testing]
+use std.system.os;
+#[testing]
+use std.types.string.str_equals;
+
 # opens the fixture repository `repo` over file://
 #[testing]
 fun open_fixture(a: *A.Allocator, fx: *fixture.Fixture, repo: str) res[Remote, Error] {
-    var url: [2048]u8;
-    var mem: writer.Memory;
-    var w:   writer.Writer = writer.memory(?mem, ?url[0], 2048);
-    format.format(?w, "file://{}/{}", ?fx.dir[0], repo);
+    var url:  [2048]u8;
+    var mem:  writer.Memory;
+    var w:    writer.Writer = writer.memory(?mem, ?url[0], 2048);
+    val base: str           = fixture.dir(fx);
+    if (base[0] == '/') {
+        format.format(?w, "file://{}/{}", base, repo);
+    }
+    or {
+        format.format(?w, "file:///{}/{}", base, repo);
+    }
+    var k: usize = 7;
+    for (k < mem.len) {
+        if (url[k] == '\\') { url[k] = '/'; }
+        k = k + 1;
+    }
     url[mem.len] = 0;
     ret open(a, ?url[0], transport.options(nil));
 }
 
+# returns the expected HEAD ref name and commit id for a fixture repo
+#[testing]
+fun expected_head(fx: *fixture.Fixture, repo: str, out_name: *str, out_id: *Id) bool {
+    if (str_equals(repo, "repo") || str_equals(repo, "packed.git")) {
+        @out_name = "refs/heads/main";
+        @out_id   = fx.head;
+        ret true;
+    }
+    if (str_equals(repo, "refdelta.git")) {
+        @out_name = "refs/heads/topic/nested";
+        @out_id   = fx.topic_nested;
+        ret true;
+    }
+    if (str_equals(repo, "detached.git")) {
+        @out_name = "HEAD";
+        @out_id   = fx.v1;
+        ret true;
+    }
+    ret false;
+}
+
 # lists a fixture repository's tags and writes HEAD's tree and v1's from it
 #[testing]
-fun reads_fixture(name: str, repo: str) i32 {
+fun reads_fixture(repo: str) i32 {
     var a: A.Allocator;
     page.make(?a);
-    if (!fixture.have_git()) { ret 77; }
     var fx: fixture.Fixture;
-    if (!fixture.build(?a, name, ?fx)) { ret 1; }
+    if (!fixture.build(?a, ?fx)) { ret 1; }
+    fin { fixture.dnit(?fx); }
     var opened: res[Remote, Error] = open_fixture(?a, ?fx, repo);
     if (sel opened.err) { ret 2; }
     var r: Remote = opened.ok;
@@ -344,49 +383,37 @@ fun reads_fixture(name: str, repo: str) i32 {
     var listed: res[Vector[Ref], Error] = tags(?r, ?a);
     if (sel listed.err) { ret 3; }
     fin { transport.refs_dnit(?a, ?listed.ok); }
-    if (!fixture.same_refs(?a, ?fx, "tags", ?listed.ok)) { ret 4; }
+    if (!fixture.same_refs(?listed.ok, ?fx.tags)) { ret 4; }
     var heads: res[Vector[Ref], Error] = refs(?r, ?a, "refs/heads/");
     if (sel heads.err) { ret 12; }
     fin { transport.refs_dnit(?a, ?heads.ok); }
-    if (!fixture.same_refs(?a, ?fx, "heads", ?heads.ok)) { ret 13; }
-    if (!same_head(?a, ?fx, ?r, repo))                   { ret 14; }
-    var head: Id;
-    if (!fixture.read_id(?a, ?fx, "head", ?head)) { ret 5; }
+    if (!fixture.same_refs(?heads.ok, ?fx.heads)) { ret 13; }
+    if (!same_head(?a, ?fx, ?r, repo))            { ret 14; }
     var out:   [2048]u8;
-    val wrote: err[Error] = fetch(?r, ?head, fixture.path(?fx, "out", ?out[0]));
-    if (sel wrote.err)                { ret 6; }
-    if (!fixture.matches(?fx, "out")) { ret 7; }
-    var v1: Id;
-    if (!fixture.read_id(?a, ?fx, "v1", ?v1)) { ret 8; }
-    val older: err[Error] = fetch(?r, ?v1, fixture.path(?fx, "v1-out", ?out[0]));
+    val wrote: err[Error] = fetch(?r, ?fx.head, fixture.path(?fx, "out", ?out[0]));
+    if (sel wrote.err)                    { ret 6; }
+    if (!fixture.matches(?a, ?fx, "out")) { ret 7; }
+    val older: err[Error] = fetch(?r, ?fx.v1, fixture.path(?fx, "v1-out", ?out[0]));
     if (sel older.err) { ret 9; }
-    val read: i32 = reads_files(?a, ?fx, ?r, head, v1);
+    val read: i32 = reads_files(?a, ?fx, ?r, fx.head, fx.v1);
     if (read != 0) { ret 20 + read; }
     # the tree is written once: a second fetch into a full directory is refused
-    val again: err[Error] = fetch(?r, ?head, fixture.path(?fx, "out", ?out[0]));
+    val again: err[Error] = fetch(?r, ?fx.head, fixture.path(?fx, "out", ?out[0]));
     if (!sel again.err)             { ret 10; }
     if (!sel again.err.destination) { ret 11; }
     ret 0;
 }
 
-# whether the remote's head is the one in the fixture file `<repo>.head`
+# whether the remote's head matches the expected ref name and id for `repo`
 #[testing]
 fun same_head(a: *A.Allocator, fx: *fixture.Fixture, r: *Remote, repo: str) bool {
+    var want_name: str = nil;
+    var want_id:   Id;
+    if (!expected_head(fx, repo, ?want_name, ?want_id)) { ret false; }
     var got: res[Ref, Error] = head(r, a);
     if (sel got.err) { ret false; }
     fin { transport.ref_dnit(a, ?got.ok); }
-    var hex: [id.HEX_CAPACITY]u8;
-    id.hex(?got.ok.id, ?hex[0]);
-    var line: [1024]u8;
-    var mem:  writer.Memory;
-    var w:    writer.Writer = writer.memory(?mem, ?line[0], 1024);
-    format.format(?w, "{} {}\n", got.ok.name, ?hex[0]);
-    var name: [1024]u8;
-    var nmem: writer.Memory;
-    var nw:   writer.Writer = writer.memory(?nmem, ?name[0], 1024);
-    format.format(?nw, "{}.head", repo);
-    name[nmem.len] = 0;
-    ret fixture.same_bytes(a, fx, ?name[0], ?line[0], mem.len);
+    ret str_equals(got.ok.name, want_name) && id.equal(?got.ok.id, ?want_id);
 }
 
 # reads files at two commits in one call: present, nested, absent, a
@@ -404,10 +431,10 @@ fun reads_files(a: *A.Allocator, fx: *fixture.Fixture, r: *Remote, head: Id, v1:
     val got: err[Error] = files(r, a, ?reads[0], 6);
     if (sel got.err) { ret 1; }
     fin { files_dnit(a, ?reads[0], 6); }
-    if (!reads[0].found || !fixture.same_bytes(a, fx, "repo/big.txt", reads[0].data, reads[0].len))              { ret 2; }
-    if (!reads[1].found || !fixture.same_bytes(a, fx, "v1-big.txt", reads[1].data, reads[1].len))                { ret 3; }
-    if (!reads[2].found || !fixture.same_bytes(a, fx, "repo/src/deep/er/copy.txt", reads[2].data, reads[2].len)) { ret 4; }
-    if (reads[3].found || reads[4].found || reads[5].found)                                                      { ret 5; }
+    if (!reads[0].found || !fixture.same_bytes(reads[0].data, reads[0].len, ?fx.big_txt))    { ret 2; }
+    if (!reads[1].found || !fixture.same_bytes(reads[1].data, reads[1].len, ?fx.v1_big_txt)) { ret 3; }
+    if (!reads[2].found || !fixture.same_bytes(reads[2].data, reads[2].len, ?fx.copy_txt))   { ret 4; }
+    if (reads[3].found || reads[4].found || reads[5].found)                                  { ret 5; }
     # the fixture commits at 2026-01-01T00:00:00Z, and a read whose path is absent still has its time
     var i: usize = 0;
     for (i < 6) {
@@ -418,24 +445,24 @@ fun reads_files(a: *A.Allocator, fx: *fixture.Fixture, r: *Remote, head: Id, v1:
 }
 
 test file__loose_objects_and_refs {
-    ret reads_fixture("file_loose", "repo");
+    ret reads_fixture("repo");
 }
 
 test file__packed_with_ofs_deltas_and_packed_refs {
-    ret reads_fixture("file_packed", "packed.git");
+    ret reads_fixture("packed.git");
 }
 
 test file__packed_with_ref_deltas_and_loose_refs {
-    ret reads_fixture("file_refdelta", "refdelta.git");
+    ret reads_fixture("refdelta.git");
 }
 
 # a detached HEAD is named HEAD, and an unborn one is refused naming its branch
 test file__detached_and_unborn_head {
     var a: A.Allocator;
     page.make(?a);
-    if (!fixture.have_git()) { ret 77; }
     var fx: fixture.Fixture;
-    if (!fixture.build(?a, "file_head", ?fx)) { ret 1; }
+    if (!fixture.build(?a, ?fx)) { ret 1; }
+    fin { fixture.dnit(?fx); }
     var opened: res[Remote, Error] = open_fixture(?a, ?fx, "detached.git");
     if (sel opened.err) { ret 2; }
     var r: Remote = opened.ok;
@@ -516,13 +543,12 @@ fun unreachable(e: Error) bool {
     ret false;
 }
 
-# a network test: lists mach-template's tags over https, writes the newest
-# by name, and compares the tree with what `git clone --depth 1` writes. it
+# a network test: lists mach-template's tags over https, fetches the newest
+# by name, and checks the fetched working tree and manifest read directly. it
 # skips when the host cannot be reached or has no system anchors.
 test remote__mach_template_over_https {
     var a: A.Allocator;
     page.make(?a);
-    if (!fixture.have_git()) { ret 77; }
     var anchors: bundle.Loaded;
     if (!system_anchors(?a, ?anchors)) { ret 77; }
     fin { bundle.release(?a, ?anchors); }
@@ -542,24 +568,24 @@ test remote__mach_template_over_https {
     if (count == 0) { ret 3; }
     val newest: opt[*Ref] = vector.get[Ref](?listed.ok, count - 1);
     if (sel newest.none) { ret 4; }
-    val tag: *Ref = newest.some;
-    var fx:  fixture.Fixture;
-    if (!fixture.empty(?a, "https_template", ?fx)) { ret 5; }
-    var out:   [2048]u8;
-    val wrote: err[Error] = fetch(?r, ?tag.id, fixture.path(?fx, "out", ?out[0]));
+    val tag:     *Ref = newest.some;
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 5; }
+    fin { fs.scratch_remove(?scratch); }
+    var out:  [2048]u8;
+    var omem: writer.Memory;
+    var ow:   writer.Writer = writer.memory(?omem, ?out[0], 2048);
+    format.format(?ow, "{}/out", os.scratch_dir(?scratch));
+    out[omem.len] = 0;
+    val wrote: err[Error] = fetch(?r, ?tag.id, ?out[0]);
     if (sel wrote.err) {
         var line: [512]u8;
         print.eprintln(error.describe(wrote.err, ?line[0], 512));
         ret 6;
     }
-    var cmd: [4096]u8;
-    var mem: writer.Memory;
-    var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
-    format.format(?w, "git -c advice.detachedHead=false clone -q --depth 1 --branch '{}' {} '{}/clone' && sh test/compare.sh '{}/clone' > '{}/expect'",
-        tag.name, TEMPLATE, ?fx.dir[0], ?fx.dir[0], ?fx.dir[0]);
-    cmd[mem.len] = 0;
-    if (!fixture.run(?cmd[0]))        { ret 7; }
-    if (!fixture.matches(?fx, "out")) { ret 8; }
+    var file_count: usize = 0;
+    if (!fixture.verify_clean_tree(?a, ?out[0], ?file_count)) { ret 7; }
+    if (file_count == 0)                                      { ret 8; }
     var heads: res[Vector[Ref], Error] = refs(?r, ?a, "refs/heads/");
     if (sel heads.err) { ret 12; }
     fin { transport.refs_dnit(?a, ?heads.ok); }
@@ -587,7 +613,7 @@ test remote__mach_template_over_https {
     fin { transport.ref_dnit(?a, ?resolved.ok); }
     if (str_len(resolved.ok.name) != 15 || !memory.equal[u8](resolved.ok.name, "refs/heads/main", 15)) { ret 17; }
     if (!id.equal(?resolved.ok.id, ?main_id))                                                          { ret 18; }
-    # the manifest read alone matches the one the clone wrote
+    # the manifest read alone matches the one fetched into the working tree
     var manifest: FileRead   = FileRead{commit: tag.id, path: "mach.toml"};
     val got:      err[Error] = files(?r, ?a, ?manifest, 1);
     if (sel got.err) {
@@ -596,11 +622,27 @@ test remote__mach_template_over_https {
         ret 14;
     }
     fin { files_dnit(?a, ?manifest, 1); }
-    if (!manifest.found || !fixture.same_bytes(?a, ?fx, "clone/mach.toml", manifest.data, manifest.len)) { ret 15; }
+    var mpath: [2048]u8;
+    var mmem:  writer.Memory;
+    var mw:    writer.Writer = writer.memory(?mmem, ?mpath[0], 2048);
+    format.format(?mw, "{}/mach.toml", ?out[0]);
+    mpath[mmem.len] = 0;
+    val disk: res[Vector[u8], fs.FsError] = fs.read_bytes(?a, ?mpath[0]);
+    if (sel disk.err) { ret 15; }
+    var disk_bytes: Vector[u8] = disk.ok;
+    fin { vector.dnit[u8](?disk_bytes); }
+    if (!manifest.found || manifest.len != disk_bytes.len || !memory.equal[u8](manifest.data, disk_bytes.data, manifest.len)) {
+        ret 19;
+    }
     # an id the server does not have is refused in the server's own words
     var absent: Id;
     if (!parse_id(?r, "0123456789abcdef0123456789abcdef01234567", ?absent)) { ret 9; }
-    val refused: err[Error] = fetch(?r, ?absent, fixture.path(?fx, "absent", ?out[0]));
+    var apath: [2048]u8;
+    var amem:  writer.Memory;
+    var aw:    writer.Writer = writer.memory(?amem, ?apath[0], 2048);
+    format.format(?aw, "{}/absent", os.scratch_dir(?scratch));
+    apath[amem.len] = 0;
+    val refused: err[Error] = fetch(?r, ?absent, ?apath[0]);
     if (!sel refused.err) { ret 10; }
     var said: [512]u8;
     print.eprintln(error.describe(refused.err, ?said[0], 512));

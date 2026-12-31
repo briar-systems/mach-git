@@ -216,31 +216,75 @@ pub fun init(a: *A.Allocator, dir: str, branch: str) err[Error] {
 }
 
 #[testing]
-use git.fixture;
-#[testing]
 use std.allocator.page;
 #[testing]
 use std_format: std.format;
 #[testing]
 use std.io.writer;
+#[testing]
+use std.memory;
+#[testing]
+use std.system.os;
 
-# the git cli reads what init writes as an empty repository on the named branch
+# init writes an empty repository layout that open accepts with an unborn branch
 test repository__init_is_an_empty_repository {
     var a: A.Allocator;
     page.make(?a);
-    if (!fixture.have_git()) { ret 77; }
-    var fx: fixture.Fixture;
-    if (!fixture.empty(?a, "init", ?fx)) { ret 1; }
-    var out:  [2048]u8;
-    val dir:  str        = fixture.path(?fx, "work", ?out[0]);
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 1; }
+    fin { fs.scratch_remove(?scratch); }
+    var out: [2048]u8;
+    var mem: writer.Memory;
+    var w:   writer.Writer = writer.memory(?mem, ?out[0], 2048);
+    std_format.format(?w, "{}/work", os.scratch_dir(?scratch));
+    out[mem.len] = 0;
+    val dir:  str        = ?out[0];
     val made: err[Error] = init(?a, dir, "trunk");
     if (sel made.err) { ret 2; }
-    var cmd: [4096]u8;
-    var mem: writer.Memory;
-    var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
-    std_format.format(?w, "cd '{}' && test \"$(git symbolic-ref HEAD)\" = refs/heads/trunk && test -z \"$(git status --porcelain)\" && git fsck > /dev/null 2>&1 && ! git rev-parse -q --verify HEAD", dir);
-    cmd[mem.len] = 0;
-    if (!fixture.run(?cmd[0])) { ret 3; }
+    var repo:   Repository;
+    val opened: err[Error] = open(?a, dir, ?repo);
+    if (sel opened.err) { ret 3; }
+    fin { close(?repo); }
+    # verify HEAD content
+    var pbuf: [2048]u8;
+    var pmem: writer.Memory;
+    var pw:   writer.Writer = writer.memory(?pmem, ?pbuf[0], 2048);
+    std_format.format(?pw, "{}/.git/HEAD", dir);
+    pbuf[pmem.len] = 0;
+    val head_r: res[Vector[u8], fs.FsError] = fs.read_bytes(?a, ?pbuf[0]);
+    if (sel head_r.err) { ret 7; }
+    var head_v: Vector[u8] = head_r.ok;
+    fin { vector.dnit[u8](?head_v); }
+    val expect_head: str = "ref: refs/heads/trunk\n";
+    if (head_v.len != str_len(expect_head) || !memory.equal[u8](head_v.data, expect_head::*u8, head_v.len)) { ret 8; }
+    # verify config exists as a regular file
+    pmem.len = 0;
+    pw       = writer.memory(?pmem, ?pbuf[0], 2048);
+    std_format.format(?pw, "{}/.git/config", dir);
+    pbuf[pmem.len] = 0;
+    val cfg_meta: res[fs.Metadata, io_error.Error] = fs.metadata_link(?pbuf[0]);
+    if (sel cfg_meta.err)                 { ret 9; }
+    if (cfg_meta.ok.kind != fs.KIND_FILE) { ret 9; }
+    # verify skeleton directories exist and refs/heads and refs/tags are empty
+    var s: usize = 0;
+    for (s < SKELETON_COUNT) {
+        pmem.len = 0;
+        pw       = writer.memory(?pmem, ?pbuf[0], 2048);
+        std_format.format(?pw, "{}/.git/{}", dir, SKELETON[s]);
+        pbuf[pmem.len] = 0;
+        val smeta: res[fs.Metadata, io_error.Error] = fs.metadata_link(?pbuf[0]);
+        if (sel smeta.err)                { ret 10; }
+        if (smeta.ok.kind != fs.KIND_DIR) { ret 10; }
+        if (s == 2 || s == 3) {
+            val entries: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(?a, ?pbuf[0]);
+            if (sel entries.err) { ret 11; }
+            var ev: Vector[fs.Listed] = entries.ok;
+            val ec: usize             = ev.len;
+            fs.listed_dnit(?ev);
+            if (ec != 0) { ret 12; }
+        }
+        s = s + 1;
+    }
     # a second init into the same directory is refused
     val again: err[Error] = init(?a, dir, "trunk");
     if (!sel again.err)             { ret 4; }
