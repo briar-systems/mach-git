@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-31
+
+### Fixed
+
+- Tests build all fixture repositories and verify working trees purely in Mach inside scratch directories, removing all shelling out to `git` and `sh` and all working-directory-relative paths so `mach test --include-deps` passes from consumer projects (#43).
+
 ## [0.10.4] - 2026-12-29
 
 ### Fixed
