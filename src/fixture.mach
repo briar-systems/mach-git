@@ -1,141 +1,731 @@
-# fixture repositories for the tests, built by test/fixture.sh with the git cli
-#
-# each test builds its own under out/fixture/<name>, since tests run at once. where the host
-# cannot start a process there is no shell, so no fixture is built and the tests skip
+# pure-mach git test fixtures and working-tree verifier
 
+use git.fixture.pack;
+use git.fixture.pack.RawObject;
+use git.fixture.pack.TreeItem;
 use git.id;
 use git.id.Id;
-use git.transport.Ref;
+use git.object;
+use git.transport;
 use A: std.allocator;
+use std.allocator.arena;
 use std.collections.vector;
 use std.collections.vector.Vector;
 use fs: std.filesystem;
 use std.format;
+use io_error: std.io.error;
 use std.io.writer;
 use std.memory;
-use std.system.capability;
+use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.option.opt;
+use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
 
-# what std.process.exec needs of a host
-$if (capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS) {
-    use shell: git.fixture.spawned;
-}
-$or {
-    use shell: git.fixture.absent;
+# one expected entry inside the HEAD working tree
+# ---
+# path:   relative path with '/' separators
+# kind:   fs.KIND_FILE, fs.KIND_DIR, or fs.KIND_SYMLINK
+# exec:   true when a file must carry execute permission on POSIX
+# target: symlink target string for fs.KIND_SYMLINK, else nil
+# data:   expected bytes for fs.KIND_FILE, else nil
+# len:    byte count of `data`
+#[testing]
+pub rec ExpectedEntry {
+    path:   str;
+    kind:   fs.Kind;
+    exec:   bool;
+    target: str;
+    data:   *u8;
+    len:    usize;
 }
 
-# a fixture's directory, absolute, nul-terminated
+# one expected ref entry (peeled to a commit id)
+# ---
+# name: short ref name such as "main", "topic/nested", "v1"
+# id:   expected peeled commit id
+#[testing]
+pub rec ExpectedRef {
+    name: str;
+    id:   Id;
+}
+
+# one built test fixture holding scratch repos and in-memory ground truth
+# ---
+# scratch:      temporary directory owned by this fixture (removed in dnit)
+# made_scratch: true once scratch_make succeeded
+# ar:           arena backing every string, byte buffer, and vector in this fixture
+# fa:           allocator interface over `ar`
+# head:         commit id of HEAD (commit 7, refs/heads/main)
+# v1:           commit id of commit 1 (refs/heads/side, peeled refs/tags/v1)
+# v2:           peeled commit id of refs/tags/v2 (same as head)
+# topic_nested: commit id of commit 5 (refs/heads/topic/nested)
+# tags:         sorted expected tag refs (peeled)
+# heads:        sorted expected branch refs
+# big_txt:      HEAD contents of big.txt
+# v1_big_txt:   commit 1 contents of big.txt
+# copy_txt:     HEAD contents of src/deep/er/copy.txt
+# ofs_pack:     in-memory packfile v2 using real OFS_DELTA entries
+# ref_pack:     in-memory packfile v2 using real REF_DELTA entries
+# expected:     complete tree manifest for HEAD (files, dirs, symlinks)
+#[testing]
 pub rec Fixture {
-    dir: [1024]u8;
+    scratch:      os.Scratch;
+    made_scratch: bool;
+    ar:           arena.Arena;
+    fa:           A.Allocator;
+    head:         Id;
+    v1:           Id;
+    v2:           Id;
+    topic_nested: Id;
+    tags:         Vector[ExpectedRef];
+    heads:        Vector[ExpectedRef];
+    big_txt:      Vector[u8];
+    v1_big_txt:   Vector[u8];
+    copy_txt:     Vector[u8];
+    ofs_pack:     Vector[u8];
+    ref_pack:     Vector[u8];
+    expected:     Vector[ExpectedEntry];
 }
 
-# runs `command` through the shell, true when it exits 0
-pub fun run(command: str) bool {
-    ret shell.run(command);
+# copies a string into allocator `a` with a trailing nul
+fun dup_str(a: *A.Allocator, s: str) str {
+    val n:    usize             = str_len(s);
+    val made: res[*u8, A.Error] = A.allocate[u8](a, n + 1);
+    if (sel made.err) { ret nil; }
+    memory.copy[u8](made.ok, s::*u8, n);
+    made.ok[n] = 0;
+    ret made.ok;
 }
 
-# whether a git cli is on the path, without which no fixture is built
-pub fun have_git() bool {
-    ret run("git --version > /dev/null 2>&1");
+# copies `len` bytes into allocator `a`
+fun dup_bytes(a: *A.Allocator, src: *u8, len: usize) *u8 {
+    if (len == 0) { ret nil; }
+    val made: res[*u8, A.Error] = A.allocate[u8](a, len);
+    if (sel made.err) { ret nil; }
+    memory.copy[u8](made.ok, src, len);
+    ret made.ok;
 }
 
-# builds the fixture `name`
-pub fun build(a: *A.Allocator, name: str, out: *Fixture) bool {
-    ret make(a, name, true, out);
+# joins `base` and `rest` with '/' into `out` (returns `out`)
+fun join_path(base: str, rest: str, out: *u8, cap: usize) str {
+    val bl: usize = str_len(base);
+    val rl: usize = str_len(rest);
+    if (bl + 1 + rl >= cap) { ret nil; }
+    memory.copy[u8](out, base::*u8, bl);
+    var at: usize = bl;
+    if (bl > 0 && base[bl - 1] != '/' && rl > 0 && rest[0] != '/') {
+        out[at] = '/';
+        at      = at + 1;
+    }
+    memory.copy[u8](?out[at], rest::*u8, rl);
+    out[at + rl] = 0;
+    ret out;
 }
 
-# an empty directory for the test `name`, with no repositories in it
-pub fun empty(a: *A.Allocator, name: str, out: *Fixture) bool {
-    ret make(a, name, false, out);
+# writes a ref file containing "<hex>\n"
+fun write_ref_id(a: *A.Allocator, root: str, rel: str, oid: *Id) bool {
+    var pbuf: [2048]u8;
+    val p:    str = join_path(root, rel, ?pbuf[0], 2048);
+    if (p == nil) { ret false; }
+    var hex: [id.HEX_CAPACITY + 2]u8;
+    id.hex(oid, ?hex[0]);
+    val hl: usize = oid.size::usize * 2;
+    hex[hl]     = '\n';
+    hex[hl + 1] = 0;
+    ret pack.write_file(a, p, ?hex[0], hl + 1, 0o644);
 }
 
-fun make(a: *A.Allocator, name: str, repos: bool, out: *Fixture) bool {
-    var here: [1024]u8;
-    if (!shell.current_dir(a, ?here[0], 1024)) { ret false; }
-    var mem:   writer.Memory;
-    var w:     writer.Writer                  = writer.memory(?mem, ?out.dir[0], 1024);
-    val wrote: res[usize, format.FormatError] = format.format(?w, "{}/out/fixture/{}", ?here[0], name);
-    if (sel wrote.err) { ret false; }
-    out.dir[mem.len] = 0;
-    var cmd:  [2048]u8;
-    var cmem: writer.Memory;
-    var cw:   writer.Writer = writer.memory(?cmem, ?cmd[0], 2048);
-    var made: res[usize, format.FormatError];
-    if (repos)        { made = format.format(?cw, "sh test/fixture.sh '{}' > /dev/null 2>&1", ?out.dir[0]); }
-    or                { made = format.format(?cw, "rm -rf '{}' && mkdir -p '{}'", ?out.dir[0], ?out.dir[0]); }
-    if (sel made.err) { ret false; }
-    cmd[cmem.len] = 0;
-    ret run(?cmd[0]);
+# generates line 0..399 of big.txt, replacing 1-based line `n * 50` for commits 2..commit_n
+fun build_big_txt(a: *A.Allocator, commit_n: usize, out: *Vector[u8]) bool {
+    @out = vector.init[u8](a);
+    var line_buf: [128]u8;
+    var i:        usize = 0;
+    for (i < 400) {
+        val nr:      usize = i + 1;
+        var changed: usize = 0;
+        var c:       usize = 2;
+        for (c <= commit_n) {
+            if (nr == c * 50) { changed = c; }
+            c = c + 1;
+        }
+        var mem: writer.Memory;
+        var w:   writer.Writer = writer.memory(?mem, ?line_buf[0], 128);
+        if (changed != 0) {
+            format.format(?w, "changed in commit {}\n", changed);
+        }
+        or {
+            format.format(?w, "line {} of a file that changes a little in every commit\n", i);
+        }
+        if (!pack.append(out, ?line_buf[0], mem.len)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
 }
 
-# `<fixture>/<rest>` into `out`, which holds 2048 bytes
-pub fun path(f: *Fixture, rest: str, out: *u8) str {
+# appends "tail <n>\n" for commit 2..commit_n onto a copy of base big.txt
+fun build_copy_txt(a: *A.Allocator, base: *Vector[u8], commit_n: usize, out: *Vector[u8]) bool {
+    @out = vector.init[u8](a);
+    if (!pack.append(out, base.data, base.len)) { ret false; }
+    var tail: [32]u8;
+    var c:    usize = 2;
+    for (c <= commit_n) {
+        var mem: writer.Memory;
+        var w:   writer.Writer = writer.memory(?mem, ?tail[0], 32);
+        format.format(?w, "tail {}\n", c);
+        if (!pack.append(out, ?tail[0], mem.len)) { ret false; }
+        c = c + 1;
+    }
+    ret true;
+}
+
+# formats a pack filename "objects/pack/pack-<40 hex>.<ext>"
+fun pack_rel_path(sum: *[20]u8, ext: str, out: *u8, cap: usize) str {
+    val hex_chars: str   = "0123456789abcdef";
+    var hex:       [41]u8;
+    var i:         usize = 0;
+    for (i < 20) {
+        val b: u8 = (@sum)[i];
+        hex[i * 2]     = hex_chars[(b >> 4)::usize];
+        hex[i * 2 + 1] = hex_chars[(b & 0x0f)::usize];
+        i              = i + 1;
+    }
+    hex[40] = 0;
     var mem: writer.Memory;
-    var w:   writer.Writer = writer.memory(?mem, out, 2048);
-    format.format(?w, "{}/{}", ?f.dir[0], rest);
+    var w:   writer.Writer = writer.memory(?mem, out, cap);
+    format.format(?w, "objects/pack/pack-{}.{}", ?hex[0], ext);
+    if (mem.len >= cap) { ret nil; }
     out[mem.len] = 0;
     ret out;
 }
 
-# whether `dir` under the fixture lists as `expect` does
-pub fun matches(f: *Fixture, dir: str) bool {
-    var cmd: [4096]u8;
-    var mem: writer.Memory;
-    var w:   writer.Writer = writer.memory(?mem, ?cmd[0], 4096);
-    format.format(?w, "sh test/compare.sh '{}/{}' > '{}/{}.list' && cmp -s '{}/expect' '{}/{}.list'",
-        ?f.dir[0], dir, ?f.dir[0], dir, ?f.dir[0], ?f.dir[0], dir);
-    cmd[mem.len] = 0;
-    ret run(?cmd[0]);
+# writes a bare or worktree repository skeleton with pack and index
+fun write_packed_repo(a: *A.Allocator, root: str, pack_bytes: *Vector[u8], idx_bytes: *Vector[u8], sum: *[20]u8) bool {
+    var pbuf: [2048]u8;
+    var rel:  [128]u8;
+    val prel: str = pack_rel_path(sum, "pack", ?rel[0], 128);
+    if (prel == nil) { ret false; }
+    val pp: str = join_path(root, prel, ?pbuf[0], 2048);
+    if (!pack.write_file(a, pp, pack_bytes.data, pack_bytes.len, 0o644)) { ret false; }
+    val irel: str = pack_rel_path(sum, "idx", ?rel[0], 128);
+    if (irel == nil) { ret false; }
+    val ip: str = join_path(root, irel, ?pbuf[0], 2048);
+    if (!pack.write_file(a, ip, idx_bytes.data, idx_bytes.len, 0o644)) { ret false; }
+    val op: str             = join_path(root, "objects/info", ?pbuf[0], 2048);
+    val m1: err[fs.FsError] = fs.create_dir_all(a, op, 0o755);
+    if (sel m1.err) { ret false; }
+    val rh: str             = join_path(root, "refs/heads", ?pbuf[0], 2048);
+    val m2: err[fs.FsError] = fs.create_dir_all(a, rh, 0o755);
+    if (sel m2.err) { ret false; }
+    val rt: str             = join_path(root, "refs/tags", ?pbuf[0], 2048);
+    val m3: err[fs.FsError] = fs.create_dir_all(a, rt, 0o755);
+    if (sel m3.err) { ret false; }
+    ret true;
 }
 
-# the id in the fixture file `name`, a line of hex
-pub fun read_id(a: *A.Allocator, f: *Fixture, name: str, out: *Id) bool {
-    var buf:  [2048]u8;
-    val p:    str                         = path(f, name, ?buf[0]);
-    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(a, p);
-    if (sel text.err) { ret false; }
-    fin { vector.dnit[u8](?text.ok); }
-    if (vector.length[u8](?text.ok) < 40) { ret false; }
-    ret id.parse(vector.items[u8](?text.ok).data, 40, 20, out);
+# appends one expected entry to `fx.expected`
+#[testing]
+fun expect_entry(fx: *Fixture, p: str, kind: fs.Kind, exec: bool, target: str, data: *u8, len: usize) bool {
+    var t: str = nil;
+    if (target != nil) { t = dup_str(?fx.fa, target); }
+    val d:      *u8                 = dup_bytes(?fx.fa, data, len);
+    val pushed: res[usize, A.Error] = vector.push[ExpectedEntry](?fx.expected, ExpectedEntry{
+        path:   dup_str(?fx.fa, p),
+        kind:   kind,
+        exec:   exec,
+        target: t,
+        data:   d,
+        len:    len,
+    });
+    ret sel pushed.ok;
 }
 
-# whether a ref list is the one in the fixture's file `listed`, `tags` or `heads`
-pub fun same_refs(a: *A.Allocator, f: *Fixture, listed: str, tags: *Vector[Ref]) bool {
-    var buf:  [2048]u8;
-    val p:    str                         = path(f, listed, ?buf[0]);
-    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(a, p);
-    if (sel text.err) { ret false; }
-    fin { vector.dnit[u8](?text.ok); }
-    var mem: writer.Memory;
-    var w:   writer.Writer = writer.memory_growing(?mem, a);
-    fin { writer.memory_dnit(?mem); }
+# appends one expected ref to `list`
+#[testing]
+fun expect_ref(fx: *Fixture, list: *Vector[ExpectedRef], name: str, oid: *Id) bool {
+    val pushed: res[usize, A.Error] = vector.push[ExpectedRef](list, ExpectedRef{
+        name: dup_str(?fx.fa, name),
+        id:   @oid,
+    });
+    ret sel pushed.ok;
+}
+
+# appends a line "<hex> <refname>\n" to a packed-refs buffer
+fun append_packed_ref(dst: *Vector[u8], oid: *Id, name: str) bool {
+    var hex: [id.HEX_CAPACITY]u8;
+    id.hex(oid, ?hex[0]);
+    if (!pack.append(dst, ?hex[0], oid.size::usize * 2)) { ret false; }
+    if (!pack.append_str(dst, " "))                      { ret false; }
+    if (!pack.append_str(dst, name))                     { ret false; }
+    ret pack.append_str(dst, "\n");
+}
+
+# appends a peeled line "^<hex>\n" to a packed-refs buffer
+fun append_peeled_ref(dst: *Vector[u8], oid: *Id) bool {
+    var hex: [id.HEX_CAPACITY]u8;
+    id.hex(oid, ?hex[0]);
+    if (!pack.append_str(dst, "^"))                      { ret false; }
+    if (!pack.append(dst, ?hex[0], oid.size::usize * 2)) { ret false; }
+    ret pack.append_str(dst, "\n");
+}
+
+# builds the complete pure-mach fixture inside a fresh scratch directory
+# ---
+# backing: allocator backing the fixture's arena (must outlive `out`)
+# out:     fixture to populate; release with `dnit` in a `fin` block
+# ret:     true when every repo, pack, index, and expectation was created
+#[testing]
+pub fun build(backing: *A.Allocator, out: *Fixture) bool {
+    @out = Fixture{};
+    val made_arena: err[A.Error] = arena.init(?out.ar, backing, 65536);
+    if (sel made_arena.err) { ret false; }
+    val made_alloc: err[A.Error] = arena.allocator(?out.fa, ?out.ar);
+    if (sel made_alloc.err) {
+        arena.dnit(?out.ar);
+        ret false;
+    }
+
+    if (os.scratch_make(?out.scratch) < 0) {
+        arena.dnit(?out.ar);
+        ret false;
+    }
+    out.made_scratch = true;
+
+    out.tags     = vector.init[ExpectedRef](?out.fa);
+    out.heads    = vector.init[ExpectedRef](?out.fa);
+    out.expected = vector.init[ExpectedEntry](?out.fa);
+
+    val root: str          = os.scratch_dir(?out.scratch);
+    val a:    *A.Allocator = ?out.fa;
+
+    var pool: Vector[RawObject] = vector.init[RawObject](a);
+
+    # constant blobs
+    val run_sh_text:   str = "#!/bin/sh\necho hi\n";
+    val spaced_text:   str = "spaced\n";
+    val link_target:   str = "big.txt";
+    val uplink_target: str = "../../big.txt";
+
+    var empty_idx:  usize = 0;
+    var run_idx:    usize = 0;
+    var spaced_idx: usize = 0;
+    var link_idx:   usize = 0;
+    var uplink_idx: usize = 0;
+
+    if (!pack.add_object(a, ?pool, object.BLOB, nil, 0, pack.NO_BASE, ?empty_idx))                                      { ret false; }
+    if (!pack.add_object(a, ?pool, object.BLOB, run_sh_text::*u8, str_len(run_sh_text), pack.NO_BASE, ?run_idx))        { ret false; }
+    if (!pack.add_object(a, ?pool, object.BLOB, spaced_text::*u8, str_len(spaced_text), pack.NO_BASE, ?spaced_idx))     { ret false; }
+    if (!pack.add_object(a, ?pool, object.BLOB, link_target::*u8, str_len(link_target), pack.NO_BASE, ?link_idx))       { ret false; }
+    if (!pack.add_object(a, ?pool, object.BLOB, uplink_target::*u8, str_len(uplink_target), pack.NO_BASE, ?uplink_idx)) { ret false; }
+
+    # constant "with space" tree
+    var space_items: [1]TreeItem = [1]TreeItem{
+        TreeItem{mode: "100644", name: "file name.txt", id: pool.data[spaced_idx].id, dir: false},
+    };
+    var space_tree_id: Id;
+    if (!pack.add_tree(a, ?pool, ?space_items[0], 1, ?space_tree_id)) { ret false; }
+
+    # build 7-commit history with real delta chains on big.txt and src/deep/er/copy.txt
+    var big_base:     Vector[u8];
+    var prev_big_idx: usize = pack.NO_BASE;
+    var prev_cpy_idx: usize = pack.NO_BASE;
+    var prev_commit:  Id;
+    var has_parent:   bool  = false;
+    var commits:      [7]Id;
+    var big_final:    Vector[u8];
+    var copy_final:   Vector[u8];
+
+    var n: usize = 1;
+    for (n <= 7) {
+        val text_n:  usize = n;
+        var big_n:   Vector[u8];
+        var copy_n:  Vector[u8];
+        var big_idx: usize = prev_big_idx;
+        var cpy_idx: usize = prev_cpy_idx;
+
+        if (n <= 6) {
+            if (!build_big_txt(a, text_n, ?big_n)) { ret false; }
+            if (n == 1) {
+                big_base       = big_n;
+                out.v1_big_txt = vector.init[u8](a);
+                if (!pack.append(?out.v1_big_txt, big_n.data, big_n.len)) { ret false; }
+            }
+            if (!build_copy_txt(a, ?big_base, text_n, ?copy_n))                                           { ret false; }
+            if (!pack.add_object(a, ?pool, object.BLOB, big_n.data, big_n.len, prev_big_idx, ?big_idx))   { ret false; }
+            if (!pack.add_object(a, ?pool, object.BLOB, copy_n.data, copy_n.len, prev_cpy_idx, ?cpy_idx)) { ret false; }
+            prev_big_idx = big_idx;
+            prev_cpy_idx = cpy_idx;
+            big_final    = big_n;
+            copy_final   = copy_n;
+        }
+
+        val run_mode:  str = "100755";
+        var rm:        str = run_mode;
+        var copy_mode: str = "100644";
+        if (n == 7) {
+            rm        = "100644";
+            copy_mode = "100755";
+        }
+
+        var er_items: [1]TreeItem = [1]TreeItem{
+            TreeItem{mode: copy_mode, name: "copy.txt", id: pool.data[cpy_idx].id, dir: false},
+        };
+        var er_tree_id: Id;
+        if (!pack.add_tree(a, ?pool, ?er_items[0], 1, ?er_tree_id)) { ret false; }
+
+        var deep_items: [2]TreeItem = [2]TreeItem{
+            TreeItem{mode: "40000", name: "er", id: er_tree_id, dir: true},
+            TreeItem{mode: "120000", name: "uplink", id: pool.data[uplink_idx].id, dir: false},
+        };
+        var deep_tree_id: Id;
+        if (!pack.add_tree(a, ?pool, ?deep_items[0], 2, ?deep_tree_id)) { ret false; }
+
+        var src_items: [1]TreeItem = [1]TreeItem{
+            TreeItem{mode: "40000", name: "deep", id: deep_tree_id, dir: true},
+        };
+        var src_tree_id: Id;
+        if (!pack.add_tree(a, ?pool, ?src_items[0], 1, ?src_tree_id)) { ret false; }
+
+        var root_items: [6]TreeItem = [6]TreeItem{
+            TreeItem{mode: "100644", name: "big.txt", id: pool.data[big_idx].id, dir: false},
+            TreeItem{mode: "100644", name: "empty", id: pool.data[empty_idx].id, dir: false},
+            TreeItem{mode: "120000", name: "link", id: pool.data[link_idx].id, dir: false},
+            TreeItem{mode: rm, name: "run.sh", id: pool.data[run_idx].id, dir: false},
+            TreeItem{mode: "40000", name: "src", id: src_tree_id, dir: true},
+            TreeItem{mode: "40000", name: "with space", id: space_tree_id, dir: true},
+        };
+        var root_tree_id: Id;
+        if (!pack.add_tree(a, ?pool, ?root_items[0], 6, ?root_tree_id)) { ret false; }
+
+        var msg_buf: [32]u8;
+        var msg:     str = "one\n";
+        if (n == 7) {
+            msg = "modes\n";
+        }
+        or (n >= 2) {
+            var mmem: writer.Memory;
+            var mw:   writer.Writer = writer.memory(?mmem, ?msg_buf[0], 32);
+            format.format(?mw, "commit {}\n", n);
+            msg_buf[mmem.len] = 0;
+            msg               = ?msg_buf[0];
+        }
+
+        var parent_ptr: *Id = nil;
+        if (has_parent) { parent_ptr = ?prev_commit; }
+        var cid: Id;
+        if (!pack.add_commit(a, ?pool, ?root_tree_id, parent_ptr, msg, ?cid)) { ret false; }
+        commits[n - 1] = cid;
+        prev_commit    = cid;
+        has_parent     = true;
+        n              = n + 1;
+    }
+
+    out.v1           = commits[0];
+    out.topic_nested = commits[4];
+    out.head         = commits[6];
+    out.v2           = commits[6];
+
+    out.big_txt = vector.init[u8](a);
+    if (!pack.append(?out.big_txt, big_final.data, big_final.len)) { ret false; }
+    out.copy_txt = vector.init[u8](a);
+    if (!pack.append(?out.copy_txt, copy_final.data, copy_final.len)) { ret false; }
+
+    # annotated tags (including nested tag-of-tag nested -> v2 -> head)
+    var tag_v1:     Id;
+    var tag_v2:     Id;
+    var tag_nested: Id;
+    var tag_deep:   Id;
+    if (!pack.add_tag(a, ?pool, ?out.v1, object.COMMIT, "v1", "first\n", ?tag_v1))                              { ret false; }
+    if (!pack.add_tag(a, ?pool, ?out.head, object.COMMIT, "v2", "second\n", ?tag_v2))                           { ret false; }
+    if (!pack.add_tag(a, ?pool, ?tag_v2, object.TAG, "nested", "a tag of a tag\n", ?tag_nested))                { ret false; }
+    if (!pack.add_tag(a, ?pool, ?out.head, object.COMMIT, "deep/name", "a tag under a directory\n", ?tag_deep)) { ret false; }
+
+    # expected sorted refs (peeled to commit ids)
+    if (!expect_ref(out, ?out.heads, "main", ?out.head))                 { ret false; }
+    if (!expect_ref(out, ?out.heads, "side", ?out.v1))                   { ret false; }
+    if (!expect_ref(out, ?out.heads, "topic/nested", ?out.topic_nested)) { ret false; }
+
+    if (!expect_ref(out, ?out.tags, "deep/name", ?out.head)) { ret false; }
+    if (!expect_ref(out, ?out.tags, "light", ?out.head))     { ret false; }
+    if (!expect_ref(out, ?out.tags, "nested", ?out.head))    { ret false; }
+    if (!expect_ref(out, ?out.tags, "v1", ?out.v1))          { ret false; }
+    if (!expect_ref(out, ?out.tags, "v2", ?out.v2))          { ret false; }
+
+    # expected HEAD tree manifest (every file, directory, and symlink)
+    if (!expect_entry(out, "big.txt", fs.KIND_FILE, false, nil, out.big_txt.data, out.big_txt.len))                       { ret false; }
+    if (!expect_entry(out, "empty", fs.KIND_FILE, false, nil, nil, 0))                                                    { ret false; }
+    if (!expect_entry(out, "link", fs.KIND_SYMLINK, false, link_target, nil, 0))                                          { ret false; }
+    if (!expect_entry(out, "run.sh", fs.KIND_FILE, false, nil, run_sh_text::*u8, str_len(run_sh_text)))                   { ret false; }
+    if (!expect_entry(out, "src", fs.KIND_DIR, false, nil, nil, 0))                                                       { ret false; }
+    if (!expect_entry(out, "src/deep", fs.KIND_DIR, false, nil, nil, 0))                                                  { ret false; }
+    if (!expect_entry(out, "src/deep/er", fs.KIND_DIR, false, nil, nil, 0))                                               { ret false; }
+    if (!expect_entry(out, "src/deep/er/copy.txt", fs.KIND_FILE, true, nil, out.copy_txt.data, out.copy_txt.len))         { ret false; }
+    if (!expect_entry(out, "src/deep/uplink", fs.KIND_SYMLINK, false, uplink_target, nil, 0))                             { ret false; }
+    if (!expect_entry(out, "with space", fs.KIND_DIR, false, nil, nil, 0))                                                { ret false; }
+    if (!expect_entry(out, "with space/file name.txt", fs.KIND_FILE, false, nil, spaced_text::*u8, str_len(spaced_text))) { ret false; }
+
+    # build both packfiles and their v2 indices
+    var ofs_idx: Vector[u8];
+    var ofs_sum: [20]u8;
+    if (!pack.build_pack(a, ?pool, true, ?out.ofs_pack, ?ofs_idx, ?ofs_sum)) { ret false; }
+
+    var ref_idx: Vector[u8];
+    var ref_sum: [20]u8;
+    if (!pack.build_pack(a, ?pool, false, ?out.ref_pack, ?ref_idx, ?ref_sum)) { ret false; }
+
+    # 1. repo: non-bare with loose objects and loose refs
+    var pbuf:     [2048]u8;
+    val repo_git: str = join_path(root, "repo/.git", ?pbuf[0], 2048);
+    if (repo_git == nil) { ret false; }
     var i: usize = 0;
-    for (i < vector.length[Ref](tags)) {
-        val t: opt[*Ref] = vector.get[Ref](tags, i);
-        if (sel t.some) {
-            var hex: [id.HEX_CAPACITY]u8;
-            id.hex(?t.some.id, ?hex[0]);
-            format.format(?w, "{} {}\n", t.some.name, ?hex[0]);
+    for (i < pool.len) {
+        if (!pack.write_loose_object(a, repo_git, ?pool.data[i])) { ret false; }
+        i = i + 1;
+    }
+    var spbuf: [2048]u8;
+    if (!pack.write_text_file(a, join_path(repo_git, "HEAD", ?spbuf[0], 2048), "ref: refs/heads/main\n")) { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/heads/main", ?out.head))                                         { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/heads/side", ?out.v1))                                           { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/heads/topic/nested", ?out.topic_nested))                         { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/tags/v1", ?tag_v1))                                              { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/tags/v2", ?tag_v2))                                              { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/tags/nested", ?tag_nested))                                      { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/tags/deep/name", ?tag_deep))                                     { ret false; }
+    if (!write_ref_id(a, repo_git, "refs/tags/light", ?out.head))                                         { ret false; }
+
+    # 2. packed.git: bare with OFS_DELTA pack and packed-refs (with peeled tag lines)
+    val packed_dir: str = join_path(root, "packed.git", ?pbuf[0], 2048);
+    if (!write_packed_repo(a, packed_dir, ?out.ofs_pack, ?ofs_idx, ?ofs_sum))                               { ret false; }
+    if (!pack.write_text_file(a, join_path(packed_dir, "HEAD", ?spbuf[0], 2048), "ref: refs/heads/main\n")) { ret false; }
+    var prefs: Vector[u8] = vector.init[u8](a);
+    if (!pack.append_str(?prefs, "# pack-refs with: peeled fully-peeled sorted\n")) { ret false; }
+    if (!append_packed_ref(?prefs, ?out.head, "refs/heads/main"))                   { ret false; }
+    if (!append_packed_ref(?prefs, ?out.v1, "refs/heads/side"))                     { ret false; }
+    if (!append_packed_ref(?prefs, ?out.topic_nested, "refs/heads/topic/nested"))   { ret false; }
+    if (!append_packed_ref(?prefs, ?tag_deep, "refs/tags/deep/name"))               { ret false; }
+    if (!append_peeled_ref(?prefs, ?out.head))                                      { ret false; }
+    if (!append_packed_ref(?prefs, ?out.head, "refs/tags/light"))                   { ret false; }
+    if (!append_packed_ref(?prefs, ?tag_nested, "refs/tags/nested"))                { ret false; }
+    if (!append_peeled_ref(?prefs, ?out.head))                                      { ret false; }
+    if (!append_packed_ref(?prefs, ?tag_v1, "refs/tags/v1"))                        { ret false; }
+    if (!append_peeled_ref(?prefs, ?out.v1))                                        { ret false; }
+    if (!append_packed_ref(?prefs, ?tag_v2, "refs/tags/v2"))                        { ret false; }
+    if (!append_peeled_ref(?prefs, ?out.v2))                                        { ret false; }
+    if (!pack.write_file(a, join_path(packed_dir, "packed-refs", ?spbuf[0], 2048), prefs.data, prefs.len, 0o644)) {
+        ret false;
+    }
+
+    # 3. refdelta.git: bare with REF_DELTA pack, loose refs, HEAD on topic/nested
+    val refd_dir: str = join_path(root, "refdelta.git", ?pbuf[0], 2048);
+    if (!write_packed_repo(a, refd_dir, ?out.ref_pack, ?ref_idx, ?ref_sum))                                       { ret false; }
+    if (!pack.write_text_file(a, join_path(refd_dir, "HEAD", ?spbuf[0], 2048), "ref: refs/heads/topic/nested\n")) { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/heads/main", ?out.head))                                                 { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/heads/side", ?out.v1))                                                   { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/heads/topic/nested", ?out.topic_nested))                                 { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/tags/v1", ?tag_v1))                                                      { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/tags/v2", ?tag_v2))                                                      { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/tags/nested", ?tag_nested))                                              { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/tags/deep/name", ?tag_deep))                                             { ret false; }
+    if (!write_ref_id(a, refd_dir, "refs/tags/light", ?out.head))                                                 { ret false; }
+
+    # 4. detached.git: bare with detached HEAD pointing at v1 commit
+    val det_dir: str = join_path(root, "detached.git", ?pbuf[0], 2048);
+    if (!write_packed_repo(a, det_dir, ?out.ofs_pack, ?ofs_idx, ?ofs_sum)) { ret false; }
+    if (!write_ref_id(a, det_dir, "HEAD", ?out.v1))                        { ret false; }
+
+    ret true;
+}
+
+# removes the scratch directory and releases the fixture's arena
+#[testing]
+pub fun dnit(f: *Fixture) {
+    if (f == nil) { ret; }
+    if (f.made_scratch) {
+        fs.scratch_remove(?f.scratch);
+        f.made_scratch = false;
+    }
+    arena.dnit(?f.ar);
+}
+
+# returns the fixture's scratch root path
+#[testing]
+pub fun dir(f: *Fixture) str {
+    ret os.scratch_dir(?f.scratch);
+}
+
+# builds "<fixture>/<rest>" into `out` (assumed >= 2048 bytes)
+#[testing]
+pub fun path(f: *Fixture, rest: str, out: *u8) str {
+    ret join_path(dir(f), rest, out, 2048);
+}
+
+# looks up an expected entry by relative path
+#[testing]
+fun find_expected(f: *Fixture, rel: str) *ExpectedEntry {
+    var i: usize = 0;
+    for (i < f.expected.len) {
+        if (str_equals(f.expected.data[i].path, rel)) { ret ?f.expected.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# recursively verifies every entry under `abs_dir` against `f.expected`
+#[testing]
+fun verify_walk(a: *A.Allocator, f: *Fixture, abs_dir: str, rel_prefix: str, seen: *usize) bool {
+    val listed: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(a, abs_dir);
+    if (sel listed.err) { ret false; }
+    var entries: Vector[fs.Listed] = listed.ok;
+    fin { fs.listed_dnit(?entries); }
+
+    var i: usize = 0;
+    for (i < entries.len) {
+        val item: *fs.Listed = ?entries.data[i];
+        if (!sel item.name) { ret false; }
+        val name: str = item.name;
+
+        var rel_buf: [2048]u8;
+        var rel:     str = name;
+        if (rel_prefix != nil && rel_prefix[0] != 0) {
+            rel = join_path(rel_prefix, name, ?rel_buf[0], 2048);
+            if (rel == nil) { ret false; }
+        }
+        var full_buf: [2048]u8;
+        val full:     str = join_path(abs_dir, name, ?full_buf[0], 2048);
+        if (full == nil) { ret false; }
+
+        val exp: *ExpectedEntry = find_expected(f, rel);
+        if (exp == nil) { ret false; }
+
+        val meta_r: res[fs.Metadata, io_error.Error] = fs.metadata_link(full);
+        if (sel meta_r.err) { ret false; }
+        val meta: fs.Metadata = meta_r.ok;
+        if (meta.kind != exp.kind) { ret false; }
+
+        @seen = @seen + 1;
+
+        if (meta.kind == fs.KIND_DIR) {
+            if (!verify_walk(a, f, full, rel, seen)) { ret false; }
+        }
+        or (meta.kind == fs.KIND_FILE) {
+            $if ($mach.build.sys != $mach.sys.windows) {
+                val is_exec: bool = (meta.mode & 0o111) != 0;
+                if (is_exec != exp.exec) { ret false; }
+            }
+            val body: res[Vector[u8], fs.FsError] = fs.read_bytes(a, full);
+            if (sel body.err) { ret false; }
+            var bv: Vector[u8] = body.ok;
+            val ok: bool       = bv.len == exp.len && (bv.len == 0 || memory.equal[u8](bv.data, exp.data, bv.len));
+            vector.dnit[u8](?bv);
+            if (!ok) { ret false; }
+        }
+        or (meta.kind == fs.KIND_SYMLINK) {
+            var lbuf: [4096]u8;
+            val ln:   i64 = os.read_link(full::*u8, ?lbuf[0], 4096);
+            if (ln < 0) { ret false; }
+            $if ($mach.build.sys == $mach.sys.windows) {
+                var k: usize = 0;
+                for (k < ln::usize) {
+                    if (lbuf[k] == '\\') { lbuf[k] = '/'; }
+                    k = k + 1;
+                }
+            }
+            if (!str_equals(?lbuf[0], exp.target)) { ret false; }
+        }
+        or {
+            ret false;
+        }
+
+        i = i + 1;
+    }
+    ret true;
+}
+
+# verifies that `<fixture>/<rel_dir>` matches the HEAD tree manifest exactly
+# ---
+# a:       allocator for directory listings and file reads
+# f:       fixture holding expected entries
+# rel_dir: subdirectory inside the fixture scratch dir (e.g. "out")
+# ret:     true when paths, kinds, modes (POSIX), bytes, and symlink targets all match
+#[testing]
+pub fun matches(a: *A.Allocator, f: *Fixture, rel_dir: str) bool {
+    var pbuf: [2048]u8;
+    val root: str = path(f, rel_dir, ?pbuf[0]);
+    if (root == nil) { ret false; }
+    var seen: usize = 0;
+    if (!verify_walk(a, f, root, nil, ?seen)) { ret false; }
+    ret seen == f.expected.len;
+}
+
+# verifies that `actual[0..actual_len]` equals `expected`
+#[testing]
+pub fun same_bytes(actual: *u8, actual_len: usize, expected: *Vector[u8]) bool {
+    if (actual_len != expected.len) { ret false; }
+    if (actual_len == 0)            { ret true; }
+    ret memory.equal[u8](actual, expected.data, actual_len);
+}
+
+# verifies that sorted refs returned by a remote match `expected` exactly
+#[testing]
+pub fun same_refs(refs: *Vector[transport.Ref], expected: *Vector[ExpectedRef]) bool {
+    if (refs.len != expected.len) { ret false; }
+    var i: usize = 0;
+    for (i < refs.len) {
+        val got: *transport.Ref = ?refs.data[i];
+        val exp: *ExpectedRef   = ?expected.data[i];
+        if (!str_equals(got.name, exp.name)) { ret false; }
+        if (!id.equal(?got.id, ?exp.id))     { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# recursively verifies that a fetched directory has no `.git`, readable files, and valid symlinks
+#[testing]
+pub fun verify_clean_tree(a: *A.Allocator, abs_dir: str, file_count: *usize) bool {
+    val listed: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(a, abs_dir);
+    if (sel listed.err) { ret false; }
+    var entries: Vector[fs.Listed] = listed.ok;
+    fin { fs.listed_dnit(?entries); }
+
+    var i: usize = 0;
+    for (i < entries.len) {
+        val item: *fs.Listed = ?entries.data[i];
+        if (!sel item.name)                { ret false; }
+        if (str_equals(item.name, ".git")) { ret false; }
+
+        var full_buf: [2048]u8;
+        val full:     str = join_path(abs_dir, item.name, ?full_buf[0], 2048);
+        if (full == nil) { ret false; }
+
+        val meta_r: res[fs.Metadata, io_error.Error] = fs.metadata_link(full);
+        if (sel meta_r.err) { ret false; }
+        val meta: fs.Metadata = meta_r.ok;
+
+        if (meta.kind == fs.KIND_DIR) {
+            if (!verify_clean_tree(a, full, file_count)) { ret false; }
+        }
+        or (meta.kind == fs.KIND_FILE) {
+            val body: res[Vector[u8], fs.FsError] = fs.read_bytes(a, full);
+            if (sel body.err) { ret false; }
+            var bv: Vector[u8] = body.ok;
+            vector.dnit[u8](?bv);
+            @file_count = @file_count + 1;
+        }
+        or (meta.kind == fs.KIND_SYMLINK) {
+            var lbuf: [4096]u8;
+            if (os.read_link(full::*u8, ?lbuf[0], 4096) < 0) { ret false; }
+            @file_count = @file_count + 1;
+        }
+        or {
+            ret false;
         }
         i = i + 1;
     }
-    val n: usize = vector.length[u8](?text.ok);
-    ret mem.len == n && memory.equal[u8](mem.buf, vector.items[u8](?text.ok).data, n);
-}
-
-# whether `len` bytes at `data` are the fixture file `name`
-pub fun same_bytes(a: *A.Allocator, f: *Fixture, name: str, data: *u8, len: usize) bool {
-    var buf:  [2048]u8;
-    val p:    str                         = path(f, name, ?buf[0]);
-    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(a, p);
-    if (sel text.err) { ret false; }
-    fin { vector.dnit[u8](?text.ok); }
-    if (vector.length[u8](?text.ok) != len) { ret false; }
-    ret len == 0 || memory.equal[u8](vector.items[u8](?text.ok).data, data, len);
+    ret true;
 }

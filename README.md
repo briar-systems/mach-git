@@ -75,9 +75,9 @@ mach build .
 mach test . --timeout 5m
 ```
 
-The tests build fixture repositories with the git cli (`test/fixture.sh`) and
-skip without one. One test reads github.com over HTTPS and skips when the host
-is unreachable.
+The tests build all fixture repositories purely in Mach inside temporary scratch
+directories and need no external `git` CLI. One test reads github.com over
+HTTPS and skips when the host is unreachable.
 
 ## Workflow
 

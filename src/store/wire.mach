@@ -222,8 +222,6 @@ use git.tree;
 #[testing]
 use std.allocator.page;
 #[testing]
-use fs: std.filesystem;
-#[testing]
 use std.types.bool.false;
 #[testing]
 use std.types.bool.true;
@@ -260,56 +258,48 @@ fun count_kinds(f: *Format, data: *u8, len: usize, counts: *[8]usize) bool {
     ret true;
 }
 
-# reads a fixture pack, checks it holds deltas of `kind`, and writes HEAD's tree from it
+# reads an in-memory fixture pack, checks it holds deltas of `kind`, and writes HEAD's tree from it
 #[testing]
-fun pack_writes_head(name: str, file: str, kind: u8) i32 {
+fun pack_writes_head(use_ofs: bool, kind: u8) i32 {
     var a: A.Allocator;
     page.make(?a);
     var fx: fixture.Fixture;
-    if (!fixture.have_git())           { ret 77; }
-    if (!fixture.build(?a, name, ?fx)) { ret 1; }
-    var buf:  [2048]u8;
-    var data: res[Vector[u8], fs.FsError] = fs.read_bytes(?a, fixture.path(?fx, file, ?buf[0]));
-    if (sel data.err) { ret 2; }
-    fin { vector.dnit[u8](?data.ok); }
-    val bytes:  *u8   = vector.items[u8](?data.ok).data;
-    val len:    usize = vector.length[u8](?data.ok);
+    if (!fixture.build(?a, ?fx)) { ret 1; }
+    fin { fixture.dnit(?fx); }
+    var src: *Vector[u8] = ?fx.ref_pack;
+    if (use_ofs) { src = ?fx.ofs_pack; }
+    val bytes:  *u8   = vector.items[u8](src).data;
+    val len:    usize = vector.length[u8](src);
     var counts: [8]usize;
     if (!count_kinds(?format.SHA1, bytes, len, ?counts)) { ret 3; }
     if (counts[kind::usize] == 0)                        { ret 4; }
-    var head: Id;
-    if (!fixture.read_id(?a, ?fx, "head", ?head)) { ret 5; }
     var s:      Store;
     val opened: err[Error] = open(?a, ?format.SHA1, bytes, len, ?s);
     if (sel opened.err) { ret 6; }
     fin { store.close(?s); }
     var out:   [2048]u8;
-    val wrote: err[Error] = tree.materialise(?s, ?a, ?head, fixture.path(?fx, "out", ?out[0]));
-    if (sel wrote.err)                { ret 7; }
-    if (!fixture.matches(?fx, "out")) { ret 8; }
+    val wrote: err[Error] = tree.materialise(?s, ?a, ?fx.head, fixture.path(?fx, "out", ?out[0]));
+    if (sel wrote.err)                    { ret 7; }
+    if (!fixture.matches(?a, ?fx, "out")) { ret 8; }
     ret 0;
 }
 
 test wire__ofs_deltas {
-    ret pack_writes_head("wire_ofs", "ofs.pack", pack.OFS_DELTA);
+    ret pack_writes_head(true, pack.OFS_DELTA);
 }
 
 test wire__ref_deltas {
-    ret pack_writes_head("wire_ref", "ref.pack", pack.REF_DELTA);
+    ret pack_writes_head(false, pack.REF_DELTA);
 }
 
 test wire__refuses_a_damaged_pack {
     var a: A.Allocator;
     page.make(?a);
     var fx: fixture.Fixture;
-    if (!fixture.have_git())                     { ret 77; }
-    if (!fixture.build(?a, "wire_damaged", ?fx)) { ret 1; }
-    var buf:  [2048]u8;
-    var data: res[Vector[u8], fs.FsError] = fs.read_bytes(?a, fixture.path(?fx, "ofs.pack", ?buf[0]));
-    if (sel data.err) { ret 2; }
-    fin { vector.dnit[u8](?data.ok); }
-    val bytes: *u8   = vector.items[u8](?data.ok).data;
-    val len:   usize = vector.length[u8](?data.ok);
+    if (!fixture.build(?a, ?fx)) { ret 1; }
+    fin { fixture.dnit(?fx); }
+    val bytes: *u8   = vector.items[u8](?fx.ofs_pack).data;
+    val len:   usize = vector.length[u8](?fx.ofs_pack);
     var s:     Store;
     # a cut pack, then one changed byte
     val cut: err[Error] = open(?a, ?format.SHA1, bytes, len - 1, ?s);
